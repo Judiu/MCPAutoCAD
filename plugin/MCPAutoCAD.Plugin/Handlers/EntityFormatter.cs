@@ -639,6 +639,25 @@ namespace MCPAutoCAD.Plugin.Handlers
             d["asociativo"] = associative;
             d["escala"] = Num(() => h.PatternScale);
             d["angulo"] = Num(() => AcadUtil.ToDegrees(h.PatternAngle));
+            d["estilo_islas"] = Try(() => h.HatchStyle.ToString());
+            d["tipo_patron"] = Try(() => h.PatternType.ToString());
+            d["elevacion"] = Num(() => h.Elevation);
+            object? bgColor = Try<object?>(() =>
+            {
+                var bg = h.BackgroundColor;
+                if (bg.IsNone)
+                {
+                    return null;
+                }
+
+                return bg.IsByColor
+                    ? string.Format(CultureInfo.InvariantCulture, "{0},{1},{2}", bg.Red, bg.Green, bg.Blue)
+                    : (object)(int)bg.ColorIndex;
+            });
+            if (bgColor != null)
+            {
+                d["color_fondo"] = bgColor;
+            }
 
             var bucles = new List<Dictionary<string, object?>>(nLoops);
             bool brokenAssoc = false;
@@ -719,6 +738,7 @@ namespace MCPAutoCAD.Plugin.Handlers
                     {
                         ["indice"] = i,
                         ["tipo"] = isExternal ? "exterior" : "hueco",
+                        ["tipo_bucle"] = loop.LoopType.ToString(),
                         ["es_polilinea"] = loop.IsPolyline,
                         ["vertices"] = verts,
                         ["handles_origen"] = handlesOrigen,

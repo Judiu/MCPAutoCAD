@@ -142,6 +142,14 @@ class InstanceSelector:
             raise NoInstanceError(by_pid.keys())
         raise NoInstanceError()
 
+    def resolve_pid(self, pid: int, instances: list[Instance] | None = None) -> Instance:
+        """Devuelve la instancia con el PID indicado sin modificar _manual_pid, o lanza NoInstanceError."""
+        found = self.instances() if instances is None else instances
+        by_pid = {inst.pid: inst for inst in found}
+        if pid in by_pid:
+            return by_pid[pid]
+        raise NoInstanceError(by_pid.keys(), requested_pid=pid)
+
     def select(self, pid: int) -> Instance:
         """Fija la instancia para el resto de la sesión (seleccionar_instancia)."""
         found = self.instances()

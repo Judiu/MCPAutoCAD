@@ -76,7 +76,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
           ""p1"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""minItems"": 2, ""maxItems"": 3 },
           ""p2"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""minItems"": 2, ""maxItems"": 3 },
           ""posicion_linea"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""minItems"": 2, ""maxItems"": 3 },
-          ""rotacion"": { ""type"": ""number"", ""default"": 0 },
+          ""rotacion"": { ""type"": ""number"", ""description"": ""Solo tipo 'lineal': dirección en grados (0 por defecto)."" },
           ""estilo"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 255 },
           ""escala_global"": { ""type"": ""number"", ""exclusiveMinimum"": 0 },
           ""texto_sustituto"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 500 },
@@ -97,7 +97,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""p1"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""minItems"": 2, ""maxItems"": 3, ""description"": ""Origen de la primera línea de referencia [x, y] o [x, y, z] (WCS). Forma simple: no combinar con cotas/desde_archivo."" },
     ""p2"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""minItems"": 2, ""maxItems"": 3, ""description"": ""Origen de la segunda línea de referencia; distinto de p1."" },
     ""posicion_linea"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""minItems"": 2, ""maxItems"": 3, ""description"": ""Punto por el que pasa la línea de cota."" },
-    ""rotacion"": { ""type"": ""number"", ""default"": 0, ""description"": ""Solo tipo 'lineal': dirección de la línea de cota en grados (0 = horizontal, 90 = vertical)."" },
+    ""rotacion"": { ""type"": ""number"", ""description"": ""Solo tipo 'lineal': dirección de la línea de cota en grados (0 por defecto = horizontal, 90 = vertical). No indicar con 'alineada' ni en modo lote."" },
     ""estilo"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 255, ""description"": ""Nombre de un estilo de cota existente (sin distinguir mayúsculas); si no existe, NOT_FOUND con la lista de estilos disponibles (data.disponibles). Por defecto, el actual. En lote actúa como valor por defecto."" },
     ""escala_global"": { ""type"": ""number"", ""exclusiveMinimum"": 0, ""description"": ""Escala global (DIMSCALE) de la cota, como override de la del estilo (> 0). En lote actúa como valor por defecto."" },
     ""texto_sustituto"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 500, ""description"": ""Texto literal que sustituye a la medida; '<>' representa la medida real (p. ej. '<> m')."" },
@@ -202,7 +202,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
 
             bool hasBatch = hasCotas || hasArchivo;
             bool hasSimpleOnly = ParamReader.Has(p, "p1") || ParamReader.Has(p, "p2")
-                || ParamReader.Has(p, "posicion_linea") || ParamReader.Has(p, "rotacion")
+                || ParamReader.Has(p, "posicion_linea")
+                || (ParamReader.Has(p, "rotacion") && !PrimitiveSupport.IsZeroNumber(p, "rotacion"))
                 || ParamReader.Has(p, "texto_sustituto") || ParamReader.Has(p, "posicion_texto");
             if (hasBatch && hasSimpleOnly)
             {
@@ -285,14 +286,14 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 double rotacion = 0.0;
                 if (src.TryGetProperty("rotacion", out JsonElement rotEl))
                 {
-                    if (string.Equals(tipo, Alineada, StringComparison.Ordinal))
-                    {
-                        throw ToolException.InvalidParams(RotationOnlyLinear);
-                    }
-
                     if (rotEl.ValueKind != JsonValueKind.Number || !rotEl.TryGetDouble(out rotacion) || !double.IsFinite(rotacion))
                     {
                         throw ToolException.InvalidParams("rotacion: debe ser un número finito (grados)");
+                    }
+
+                    if (string.Equals(tipo, Alineada, StringComparison.Ordinal) && rotacion != 0.0)
+                    {
+                        throw ToolException.InvalidParams(RotationOnlyLinear);
                     }
                 }
 

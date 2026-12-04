@@ -19,6 +19,7 @@ from typing import Any
 
 import fake_plugin
 import pytest
+from mcp_autocad.server import PID_SCHEMA
 from fake_plugin import (
     ADVERTENCIA_ACEPTAR_SIN_UNIDADES,
     ADVERTENCIA_EXPORT_SIN_UNIDADES,
@@ -168,7 +169,7 @@ def test_33_herramientas_de_escritura() -> None:
 
 
 def test_versiones_0_8() -> None:
-    assert (mcp_autocad.__version__, mcp_autocad.PROTOCOL_VERSION) == ("0.8.7", "0.8")
+    assert (mcp_autocad.__version__, mcp_autocad.PROTOCOL_VERSION) == ("0.8.8", "0.8")
     assert (fake_plugin.FAKE_PLUGIN_VERSION, fake_plugin.FAKE_PROTOCOL_VERSION) == ("0.8.0", "0.8")
 
 
@@ -225,7 +226,8 @@ def test_tools_list_publica_57_con_schema_del_manifest() -> None:
         for t in tools:
             if t.name in HERRAMIENTAS_FASE4B:
                 assert t.description == esperado[t.name]["description"] == DESCRIPCIONES_FASE4B[t.name]
-                assert t.input_schema == esperado[t.name]["inputSchema"]
+                raw = esperado[t.name]["inputSchema"]
+                assert t.input_schema == {**raw, "properties": {**raw.get("properties", {}), "pid": PID_SCHEMA}}
 
     run(world.server(), body)
 

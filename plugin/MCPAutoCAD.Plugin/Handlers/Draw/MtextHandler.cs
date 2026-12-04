@@ -78,9 +78,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""posicion"": " + PrimitiveSupport.PointSchema + @",
     ""texto"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 2000, ""description"": ""Texto literal; los saltos de línea se convierten en párrafos. Forma simple: no combinar con mtexts."" },
     ""altura"": { ""type"": ""number"", ""exclusiveMinimum"": 0, ""description"": ""Altura del texto en unidades del dibujo (> 0)."" },
-    ""ancho"": { ""type"": ""number"", ""minimum"": 0, ""default"": 0, ""description"": ""Ancho de ajuste de línea en unidades del dibujo (0 = sin ajuste)."" },
-    ""rotacion"": " + PrimitiveSupport.AngleSchemaDefault0 + @",
-    ""adjunto"": { ""type"": ""string"", ""enum"": [""superior_izquierda"", ""superior_centro"", ""superior_derecha"", ""medio_izquierda"", ""medio_centro"", ""medio_derecha"", ""inferior_izquierda"", ""inferior_centro"", ""inferior_derecha""], ""default"": ""superior_izquierda"", ""description"": ""Qué punto del cuadro de texto coincide con posicion."" },
+    ""ancho"": { ""type"": ""number"", ""minimum"": 0, ""description"": ""Ancho de ajuste de línea en unidades del dibujo (0 = sin ajuste por defecto)."" },
+    ""rotacion"": " + PrimitiveSupport.AngleSchema + @",
+    ""adjunto"": { ""type"": ""string"", ""enum"": [""superior_izquierda"", ""superior_centro"", ""superior_derecha"", ""medio_izquierda"", ""medio_centro"", ""medio_derecha"", ""inferior_izquierda"", ""inferior_centro"", ""inferior_derecha""], ""description"": ""Qué punto del cuadro de texto coincide con posicion (defecto superior_izquierda)."" },
     ""estilo"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 255, ""description"": ""Nombre de un estilo de texto existente; por defecto el estilo actual."" },
     ""mtexts"": { ""type"": ""array"", ""minItems"": 1, ""maxItems"": 100, ""items"": " + ItemSchema + @", ""description"": ""Lote: 1 a 100 MTEXT con sus propias propiedades; comparten capa, espacio, color y forzar. No combinar con la forma simple. Un solo paso de deshacer; si uno falla, no se crea ninguno."" },
     ""parrafos"": { ""type"": ""array"", ""minItems"": 1, ""maxItems"": 100, ""items"": " + ItemSchema + @", ""description"": ""Sinónimo de mtexts (nombre anterior). No combinar con mtexts."" },
@@ -172,7 +172,10 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             bool hasBatch = hasMtexts || hasParrafos;
             string batchKey = hasMtexts ? "mtexts" : "parrafos";
             bool hasSimple = ParamReader.Has(p, "posicion") || ParamReader.Has(p, "texto") || ParamReader.Has(p, "altura")
-                || ParamReader.Has(p, "ancho") || ParamReader.Has(p, "rotacion") || ParamReader.Has(p, "adjunto") || ParamReader.Has(p, "estilo");
+                || (ParamReader.Has(p, "ancho") && !PrimitiveSupport.IsZeroNumber(p, "ancho"))
+                || (ParamReader.Has(p, "rotacion") && !PrimitiveSupport.IsZeroNumber(p, "rotacion"))
+                || (ParamReader.Has(p, "adjunto") && !PrimitiveSupport.IsStringValue(p, "adjunto", Attachments[0]))
+                || ParamReader.Has(p, "estilo");
             if (hasBatch && hasSimple)
             {
                 throw ToolException.InvalidParams(batchKey + ": no se puede combinar con posicion, texto, altura, ancho, rotacion, adjunto o estilo");

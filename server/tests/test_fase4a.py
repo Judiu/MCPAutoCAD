@@ -48,6 +48,7 @@ from test_server import LOCAL_ORDER, MANIFEST_ORDER, World, _guardar_manifest, r
 from mcp_autocad.client import PipeClient
 from mcp_autocad.discovery import Instance
 from mcp_autocad.errors import RPC_CODE_TO_SYMBOLIC, PluginError
+from mcp_autocad.server import PID_SCHEMA
 
 NO_INSTANCE = "AutoCAD no está abierto o el plugin no cargó."
 UNITS_UNKNOWN = "[UNITS_UNKNOWN] El dibujo no declara unidades (INSUNITS=0)."
@@ -144,7 +145,8 @@ def test_tools_list_publica_las_11_de_fase4a_con_schema_del_manifest() -> None:
         assert len(tools) == 61
         publicadas = {t.name: t for t in tools}
         for name in HERRAMIENTAS_FASE4A:
-            assert publicadas[name].input_schema == esperado[name]["inputSchema"], name
+            raw = esperado[name]["inputSchema"]
+            assert publicadas[name].input_schema == {**raw, "properties": {**raw.get("properties", {}), "pid": PID_SCHEMA}}, name
             assert publicadas[name].input_schema["additionalProperties"] is False, name
             assert publicadas[name].description == esperado[name]["description"], name
 

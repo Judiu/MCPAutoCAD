@@ -275,14 +275,14 @@ def error_lote(funcion: Any, *args: Any) -> str:
 
 def test_versiones_0_8() -> None:
     # Servidor 0.8.2 (respaldo accoreconsole, umbrales de unidad, plazo 300 s); el plugin y el protocolo siguen en 0.8.0 / "0.8".
-    assert (mcp_autocad.__version__, mcp_autocad.PROTOCOL_VERSION) == ("0.8.7", "0.8")
+    assert (mcp_autocad.__version__, mcp_autocad.PROTOCOL_VERSION) == ("0.8.8", "0.8")
     assert server_mod.PROTOCOL_VERSION == "0.8"
     assert (fake_plugin.FAKE_PLUGIN_VERSION, fake_plugin.FAKE_PROTOCOL_VERSION) == ("0.8.0", "0.8")
 
 
 def test_pyproject_0_8_con_ezdxf_opcional() -> None:
     texto = (RAIZ / "server" / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.8.7"' in texto
+    assert 'version = "0.8.8"' in texto
     assert '[project.optional-dependencies]' in texto and 'oda = ["ezdxf>=1.4"]' in texto
 
 
@@ -356,8 +356,9 @@ def test_auditar_archivo_publicada_con_origen_sin_tocar_el_manifest() -> None:
         assert origen["description"] == "auto = plugin si hay instancia, si no ODA; plugin; oda = respaldo sin AutoCAD (ODA File Converter + ezdxf)."
         assert tool.description == DESCRIPCION_AUDITAR_ARCHIVO
         assert tool.input_schema["additionalProperties"] is False
-        sin_origen = {k: v for k, v in tool.input_schema["properties"].items() if k not in ("origen", "incluir_auxiliares")}
+        sin_origen = {k: v for k, v in tool.input_schema["properties"].items() if k not in ("origen", "incluir_auxiliares", "pid")}
         assert tool.input_schema["properties"]["incluir_auxiliares"]["default"] is False
+        assert tool.input_schema["properties"]["pid"] == server_mod.PID_SCHEMA
         assert sin_origen == AUDITAR_ARCHIVO_SCHEMA["properties"]
 
     run(world.server(manifest_path=None), body)
@@ -370,7 +371,7 @@ def test_sin_manifest_ni_copia_publica_entrada_propia() -> None:
         assert [t.name for t in tools] == ["auditar_archivo", *LOCAL_ORDER]
         propia = tools[0]
         assert propia.description == descripcion_auditar_archivo()
-        assert set(propia.input_schema["properties"]) == set(AUDITAR_ARCHIVO_SCHEMA["properties"]) | {"origen", "incluir_auxiliares"}
+        assert set(propia.input_schema["properties"]) == set(AUDITAR_ARCHIVO_SCHEMA["properties"]) | {"origen", "incluir_auxiliares", "pid"}
 
     run(World().server(manifest_path=None), body)
 

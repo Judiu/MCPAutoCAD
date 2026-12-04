@@ -40,6 +40,7 @@ namespace MCPAutoCAD.Plugin.Handlers
   ""properties"": {
     ""pid"": { ""type"": ""integer"" },
     ""version_autocad"": { ""type"": ""string"" },
+    ""autocad"": { ""type"": [""string"", ""null""], ""description"": ""Año comercial y serie interna (p. ej. 'AutoCAD 2026 (R25.1)', 'AutoCAD 2027 (R26.0)')."" },
     ""plugin_version"": { ""type"": ""string"" },
     ""documento"": {
       ""type"": [""object"", ""null""],
@@ -173,10 +174,12 @@ namespace MCPAutoCAD.Plugin.Handlers
                 };
             }
 
+            string versionAutocad = AcApp.Version.ToString();
             return new
             {
                 pid = ctx.Pid,
-                version_autocad = AcApp.Version.ToString(),
+                version_autocad = versionAutocad,
+                autocad = AutocadVersionLabel.Format(versionAutocad),
                 plugin_version = PluginInfo.PluginVersion,
                 documento,
                 insunits,

@@ -28,6 +28,7 @@ import mcp_autocad.server as server_module
 from mcp_autocad.client import PipeClient
 from mcp_autocad.discovery import Instance
 from mcp_autocad.errors import PluginError
+from mcp_autocad.server import PID_SCHEMA
 
 FASE2 = [
     "auditar_capas",
@@ -115,7 +116,8 @@ def test_tools_list_expone_las_10_de_fase2() -> None:
             tool = tools[name]
             assert tool.input_schema["type"] == "object", name
             assert tool.input_schema["additionalProperties"] is False, name
-            assert tool.input_schema == esperado[name]["inputSchema"], name
+            raw = esperado[name]["inputSchema"]
+            assert tool.input_schema == {**raw, "properties": {**raw.get("properties", {}), "pid": PID_SCHEMA}}, name
             assert tool.description == esperado[name]["description"], name
 
     run(world.server(), body)

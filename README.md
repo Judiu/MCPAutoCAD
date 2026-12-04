@@ -2,7 +2,7 @@
 
 Puente MCP para que un asistente compatible (Claude Code, Claude Desktop u otro cliente MCP) lea, audite, dibuje y edite dibujos en **AutoCAD** desde su API .NET en el hilo principal. Está configurado por defecto para los estándares de capas, unidades y rótulo de LPS Ingeniería Estructural (`standards/lps.json`), pero el puente es genérico y utilizable en cualquier dibujo DWG/DXF.
 
-- **Versiones actuales:** plugin **`0.10.9`** (`102` herramientas, protocolo `0.8`) · servidor **`0.8.7`** (`5` herramientas propias) · paquete **`0.9.19`**.
+- **Versiones actuales:** plugin **`0.10.10`** (`103` herramientas, protocolo `0.8`) · servidor **`0.8.8`** (`5` herramientas propias) · paquete **`0.9.20`**.
 - **Compatibilidad:** **AutoCAD 2026** (`R25.1`) y **AutoCAD 2027** (`R26.0`) x64 en Windows (.NET 10). No es compatible con AutoCAD LT ni con versiones anteriores o iguales a AutoCAD 2025 (`R25.0`, .NET 8).
 - **Contrato técnico:** [protocol.md](protocol.md).
 
@@ -12,7 +12,7 @@ Cliente MCP ──stdio──> server/  (Python >= 3.12, mcp 2.0.0; sin lógica 
                           ▼
              plugin/  (C# net10.0-windows, cargado en AutoCAD como bundle)
                ├─ Bridge: pipe por PID, cola al hilo principal, BUSY, documento_esperado, un CTRL+Z por escritura
-               ├─ Handlers (102 herramientas): lectura, auditoría, dibujo, bloques/xrefs, edición, layouts, LISP
+               ├─ Handlers (103 herramientas): lectura, auditoría, dibujo, bloques/xrefs, edición, layouts, LISP
                └─ GeometryCore (net10.0, lógica pura sin AutoCAD, suite xUnit)
 ```
 
@@ -20,15 +20,15 @@ El plugin corre **dentro** de AutoCAD: todas las escrituras agrupan sus cambios 
 
 ---
 
-## Herramientas (102 del plugin + 5 del servidor)
+## Herramientas (103 del plugin + 5 del servidor)
 
 | Área | Herramientas |
 |---|---|
 | **Puente y estado** | `ping`, `estado` (incluye modo degradado si hay comando activo), `instancias`*, `seleccionar_instancia`* |
-| **Lectura e inspección** | `listar_capas`, `estado_capas`, `consultar_entidades` (espacio o `bloque`, `bbox` WCS/local, `vertices_completos`), `propiedades` (incluye `caja_texto`, `variables_cota`, `bucles` de `HATCH`, `campos` y `respuesta`), `textos`, `bloques`, `seleccion_actual`, `xrefs`, `vista_png`, `resumen_archivo`, `leer_tabla`, `punto_de`, `distancia`, `proyectar` |
+| **Lectura e inspección** | `listar_capas`, `estado_capas`, `consultar_entidades` (espacio o `bloque`, `bbox` WCS/local, `vertices_completos`), `propiedades` (incluye `caja_texto`, `variables_cota`, `bucles`/`estilo_islas`/`tipo_bucle` de `HATCH`, `campos` y `respuesta`), `textos`, `bloques`, `seleccion_actual`, `xrefs`, `vista_png`, `resumen_archivo`, `leer_tabla`, `punto_de`, `distancia`, `proyectar` |
 | **Auditoría** | `auditar_capas`, `entidades_en_capa_0`, `auditar_bloques`, `areas_por_capa`, `verificar_cuadro_areas`, `duplicados`, `textos_fuera_de_escala`, `auditar_dibujo`, `marcar_hallazgos`, `limpiar_observaciones`, `auditar_archivo`; en lote sin abrir cada plano manualmente: `auditar_carpeta`*, `estado_auditoria`*, `cancelar_auditoria`* |
-| **Dibujo** | `crear_capa` (individual o en lote `capas`; autocarga tipos de línea estándar), `cargar_tipo_linea`, `linea`, `polilinea` (individual/lote hasta 500, `desde_archivo` y `huecos`), `circulo`, `arco`, `texto`, `mtext`, `tabla`, `insertar_bloque`, `insertar_export` (DXF/DWG estructural), `insertar_dwg` (unificación conservando bloques, `DIMENSION` y capas), `importar_geometria` (DXF), `insertar_imagen`, `cota` (individual/lote hasta 500, `desde_archivo`, `fondo_texto`, `transparencia`, `tolerancia_eje_grados`), `hatch` (sólido, predefinido, clonado del dibujo e islas `huecos`/`huecos_handles`) |
-| **Edición** | `mover` (único o lote `movimientos`), `copiar`, `rotar`, `escalar`, `borrar`, `borrar_por_filtro`, `mover_por_filtro`, `borrar_fuera_de`, `borrar_excepto_seleccion`, `cambiar_capa`, `cambiar_propiedades` (con `respuesta`), `editar_polilinea` (conserva handle y reevalúa `HATCH` asociativos), `editar_mtext` (con `rotacion` y `respuesta`), `reemplazar_texto` (conserva formato o permite `cruzar_formato`), `editar_cota` (`fondo_texto`, `dimtmove`, `mover_solo_texto`, `respuesta`), `estilo_cota` (variables completas, lectura e overrides), `editar_tabla`, `unir_lineas`, `extender_linea` |
+| **Dibujo** | `crear_capa` (individual o en lote `capas`; autocarga tipos de línea estándar), `cargar_tipo_linea`, `linea`, `polilinea` (individual/lote hasta 500, `desde_archivo` y `huecos`), `circulo`, `arco`, `texto`, `mtext`, `tabla`, `insertar_bloque`, `insertar_export` (DXF/DWG estructural), `insertar_dwg` (unificación conservando bloques, `DIMENSION` y capas), `importar_geometria` (DXF), `insertar_imagen`, `cota` (individual/lote hasta 500, `desde_archivo`, `fondo_texto`, `transparencia`, `tolerancia_eje_grados`), `hatch` (sólido, predefinido, clonado del dibujo, islas `huecos`/`huecos_handles`, `estilo_islas` y `conservar_orden_de`) |
+| **Edición** | `mover` (único o lote `movimientos`), `copiar`, `rotar`, `escalar`, `borrar`, `borrar_por_filtro`, `mover_por_filtro`, `borrar_fuera_de`, `borrar_excepto_seleccion`, `cambiar_capa`, `cambiar_propiedades` (con `respuesta`), `editar_polilinea` (conserva handle y reevalúa `HATCH` asociativos), `editar_hatch` (edita/reemplaza/añade/quita bucles, reasocia y ajusta `estilo_islas` conservando handle y draworder), `editar_mtext` (con `rotacion` y `respuesta`), `reemplazar_texto` (conserva formato o permite `cruzar_formato`), `editar_cota` (`fondo_texto`, `dimtmove`, `mover_solo_texto`, `respuesta`), `estilo_cota` (variables completas, lectura e overrides), `editar_tabla`, `unir_lineas`, `extender_linea` |
 | **Bloques y Xrefs** | `editar_bloque` (`borrar`, `cambiar_capa` o `cambiar_propiedades` dentro de definiciones de bloque filtrando por `capas`, `tipos`, `handles` o `contiene`), `explotar`, `adjuntar_xref`, `gestionar_xref` |
 | **Geometría paramétrica** | `muro`, `muros_desde_lineas`, `ejes_rejilla`, `recinto`, `offset`, `array_rectangular`, `array_polar`, `vano`, `union_muros`, `cotas_automaticas`; previsualización interactiva: `confirmar`, `descartar_preview` |
 | **Limpieza** | `purgar`, `normalizar_capas`, `corregir_unidades_bloques` |
@@ -47,7 +47,9 @@ Cada ventana de AutoCAD en ejecución abre su propio named pipe aislado por usua
 `\\.\pipe\mcp-autocad-<usuario>-<PID>`
 
 - Es posible tener abiertos **AutoCAD 2026 y AutoCAD 2027 al mismo tiempo** (o varias instancias) en el mismo equipo.
-- Use `instancias` para listar los PIDs activos con su versión de AutoCAD y dibujo abierto, y `seleccionar_instancia` para dirigir la sesión MCP a uno concreto (o fije `MCP_AUTOCAD_PID`).
+- Use `instancias` para listar los PIDs activos con su etiqueta (`autocad`, p. ej. `AutoCAD 2026 (R25.1)` o `AutoCAD 2027 (R26.0)`), `version_autocad` y los dibujos abiertos (`estado` también devuelve `autocad` y `version_autocad`).
+- **Una sola sesión alternando instancias:** use `seleccionar_instancia` (fija la instancia por defecto del servidor) o configure `MCP_AUTOCAD_PID`.
+- **Varias sesiones en paralelo compartiendo el mismo servidor MCP** (por ejemplo, varios chats abiertos en un mismo cliente): **no dependa de `seleccionar_instancia`** porque la selección por defecto es compartida entre sesiones; pase el parámetro opcional **`pid`** en cada llamada (dirige solo esa llamada a ese PID sin modificar la selección global) junto con `documento_esperado`, o ejecute procesos MCP separados con `MCP_AUTOCAD_PID`.
 - Con múltiples pestañas abiertas dentro de una misma instancia, pase `documento_esperado` (nombre o ruta) para garantizar que la escritura se rechace con `WRONG_DOC` si el dibujo activo en pantalla cambió.
 
 ---

@@ -43,7 +43,10 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         /// <summary>Límite de contornos por handles (sin lote: un HATCH por llamada).</summary>
         public const int MaxContourHandles = 50;
 
-        private static readonly string[] Own = { "contorno", "patron", "patron_de", "escala", "angulo" };
+        private static readonly string[] Own = { "contorno", "patron", "patron_de", "escala", "angulo", "estilo_islas", "conservar_orden_de" };
+        private static readonly string[] IslandStyles = { "normal", "outer", "ignore" };
+        internal const string SchemaEstiloIslas =
+            @"{ ""type"": ""string"", ""enum"": [""normal"", ""outer"", ""ignore""], ""description"": ""Estilo de detección de islas (HatchStyle: 'normal' = alterna islas/huecos, 'outer' = solo islas externas, 'ignore' = ignora islas interiores). Con huecos se fija 'normal' por defecto."" }";
         private static readonly string[] Allowed = PrimitiveSupport.Concat(
             PrimitiveSupport.Concat(Own, EntityColor.ParamNames),
             DrawWrite.CommonParams);
@@ -82,6 +85,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""patron_de"": { ""type"": ""string"", ""pattern"": ""^[0-9A-Fa-f]{1,16}$"", ""description"": ""Handle de un HATCH existente del dibujo: copia su patrón (también los definidos en el dibujo), tipo, origen, escala, ángulo y color (si no se pasa color). escala y angulo, si se pasan, lo sustituyen. Exclusivo con patron."" },
     ""escala"": { ""type"": ""number"", ""exclusiveMinimum"": 0, ""description"": ""Escala del patrón (> 0; se ignora con SOLID). Por defecto 1, o la del HATCH copiado (patron_de o patrón del dibujo)."" },
     ""angulo"": { ""type"": ""number"", ""description"": ""Grados. Por defecto 0, o el del HATCH copiado. Cualquier valor finito (se normaliza a [0, 360))."" },
+    ""estilo_islas"": " + SchemaEstiloIslas + @",
+    ""conservar_orden_de"": " + ParamReader.SchemaHandle + @",
     ""color"": " + EntityColor.SchemaColor + @",
     ""color_rgb"": " + EntityColor.SchemaColorRgb + @",
     ""capa"": " + DrawWrite.SchemaCapa + @",
@@ -105,7 +110,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         ""area"": { ""type"": [""number"", ""null""] },
         ""n_bucles"": { ""type"": ""integer"" },
         ""asociativo"": { ""type"": ""boolean"" },
+        ""estilo_islas"": { ""type"": ""string"" },
         ""contorno_handles"": { ""type"": [""array"", ""null""], ""items"": { ""type"": ""string"" } },
+        ""orden_conservado_de"": { ""type"": [""string"", ""null""] },
         ""bbox"": { ""type"": [""array"", ""null""] }
       }
     }");
@@ -122,6 +129,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 string? patronDe,
                 double? scale,
                 double? angle,
+                HatchStyle? estiloIslas,
+                string? conservarOrdenDe,
                 ColorSpec? color,
                 DrawWrite.Common common)
             {
@@ -133,6 +142,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 PatronDe = patronDe;
                 Scale = scale;
                 Angle = angle;
+                EstiloIslas = estiloIslas;
+                ConservarOrdenDe = conservarOrdenDe;
                 Color = color;
                 Common = common;
             }
@@ -157,6 +168,10 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
 
             /// <summary>Grados normalizados a [0, 360) o null (por defecto o el del HATCH copiado).</summary>
             public double? Angle { get; }
+
+            public HatchStyle? EstiloIslas { get; }
+
+            public string? ConservarOrdenDe { get; }
 
             public ColorSpec? Color { get; }
             public DrawWrite.Common Common { get; }
@@ -264,13 +279,27 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             double? scale = ParamReader.OptionalNumber(p, "escala", 0, double.PositiveInfinity, exclusiveMin: true);
             double? angleRaw = PrimitiveSupport.OptionalFinite(p, "angulo");
             double? angle = angleRaw == null ? null : Angles.Normalize360(angleRaw.Value);
+            HatchStyle? estiloIslas = ParseIslandStyle(p);
+            string? conservarOrdenDe = ParamReader.OptionalHandle(p, "conservar_orden_de")?.ToUpperInvariant();
             ColorSpec? color = EntityColor.Read(p);
             DrawWrite.Common common = DrawWrite.ReadCommon(p, DefaultConcept);
-            return new Params(handles, holeHandles, vertices, holes, pattern, patronDe, scale, angle, color, common);
+            return new Params(handles, holeHandles, vertices, holes, pattern, patronDe, scale, angle, estiloIslas, conservarOrdenDe, color, common);
+        }
+
+        internal static HatchStyle? ParseIslandStyle(JsonElement p)
+        {
+            string? val = ParamReader.OptionalEnum(p, "estilo_islas", IslandStyles);
+            return val switch
+            {
+                "normal" => HatchStyle.Normal,
+                "outer" => HatchStyle.Outer,
+                "ignore" => HatchStyle.Ignore,
+                _ => null,
+            };
         }
 
         /// <summary>contorno.handles / contorno.huecos_handles: 1–50 handles hexadecimales sin repetidos (mayúsculas).</summary>
-        private static List<string> ReadHandles(JsonElement el, string name)
+        internal static List<string> ReadHandles(JsonElement el, string name)
         {
             if (el.ValueKind != JsonValueKind.Array || el.GetArrayLength() < 1 || el.GetArrayLength() > MaxContourHandles)
             {
@@ -377,10 +406,34 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 templateId = PlanPatternTemplate(db, p);
             }
 
+            ObjectId orderRefId = p.ConservarOrdenDe != null
+                ? CheckOrderRef(db, p.ConservarOrdenDe, p.Common.Espacio)
+                : ObjectId.Null;
+
             PlacementCheck.Run(db, p.Common.Espacio, boxes, p.Common.Forzar, etiqueta, warnings);
 
             int pid = ctx.Pid;
-            return UndoGroup.Run(doc, d => Write(d, p, ids, holeIds, templateId, pid, ins, warnings));
+            return UndoGroup.Run(doc, d => Write(d, p, ids, holeIds, templateId, orderRefId, pid, ins, warnings));
+        }
+
+        private static ObjectId CheckOrderRef(Database db, string handle, string? espacio)
+        {
+            using (Transaction tr = db.TransactionManager.StartOpenCloseTransaction())
+            {
+                SpaceResolver.ResolvedSpace resolved = SpaceResolver.Resolve(db, tr, espacio);
+                Entity e = AcadUtil.TryGetEntityByHandle(db, handle, tr) ?? throw ToolException.EntityNotFound(handle);
+                string? owner = SpaceResolver.OwnerName(e, tr);
+                if (!string.Equals(owner, resolved.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw ToolException.InvalidParams(
+                        "conservar_orden_de: la entidad " + handle + " no está en el espacio '" + resolved.Name + "'",
+                        new Dictionary<string, object?> { ["handle"] = handle, ["espacio"] = owner });
+                }
+
+                ObjectId id = e.ObjectId;
+                tr.Commit();
+                return id;
+            }
         }
 
         /// <summary>
@@ -665,7 +718,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         /// dependiente de xref → <see cref="HatchBoundary.XrefLayer"/> (data.handle, data.capa). Congelada o apagada
         /// no impide asociar el sombreado: no se rechaza.
         /// </summary>
-        private static void RequireBoundaryLayer(Entity e, int i, string handle, Transaction tr)
+        internal static void RequireBoundaryLayer(Entity e, int i, string handle, Transaction tr)
         {
             if (e.LayerId.IsNull)
             {
@@ -689,7 +742,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         /// LWPOLYLINE (criterio <see cref="HatchBoundary.IsClosedPolyline"/>), POLYLINE 2D (criterio de
         /// <see cref="AuditSupport.TryArea"/>: Closed o primero = último con ≥ 3 vértices), CIRCLE, ELLIPSE cerrada.
         /// </summary>
-        private static bool IsClosedContour(Entity e)
+        internal static bool IsClosedContour(Entity e)
         {
             try
             {
@@ -724,12 +777,12 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         private static string Paso = "";
 
         private static object Write(
-            Document doc, Params p, List<ObjectId>? ids, List<ObjectId>? holeIds, ObjectId templateId, int pid, int ins, List<string> warnings)
+            Document doc, Params p, List<ObjectId>? ids, List<ObjectId>? holeIds, ObjectId templateId, ObjectId orderRefId, int pid, int ins, List<string> warnings)
         {
             Paso = "inicio";
             try
             {
-                return WriteCore(doc, p, ids, holeIds, templateId, pid, ins, warnings);
+                return WriteCore(doc, p, ids, holeIds, templateId, orderRefId, pid, ins, warnings);
             }
             catch (Autodesk.AutoCAD.Runtime.Exception ex)
             {
@@ -739,7 +792,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         }
 
         private static object WriteCore(
-            Document doc, Params p, List<ObjectId>? ids, List<ObjectId>? holeIds, ObjectId templateId, int pid, int ins, List<string> warnings)
+            Document doc, Params p, List<ObjectId>? ids, List<ObjectId>? holeIds, ObjectId templateId, ObjectId orderRefId, int pid, int ins, List<string> warnings)
         {
             Database db = doc.Database;
             using (Transaction tr = db.TransactionManager.StartTransaction())
@@ -823,6 +876,16 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     hatch.Associative = ids != null;
                 }
 
+                if (p.EstiloIslas.HasValue)
+                {
+                    hatch.HatchStyle = p.EstiloIslas.Value;
+                }
+                else if (holeIds != null || p.Holes != null || templateId.IsNull)
+                {
+                    // Con huecos o creación directa: fijar Normal explícitamente para que un estilo heredado (Ignore/Outer) no tape las islas.
+                    hatch.HatchStyle = HatchStyle.Normal;
+                }
+
                 if (ids != null)
                 {
                     for (int i = 0; i < ids.Count; i++)
@@ -867,6 +930,25 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
 
                 Paso = "EvaluateHatch";
                 hatch.EvaluateHatch(true);
+                hatch.RecordGraphicsModified(true);
+
+                string? ordenConservadoDe = null;
+                if (!orderRefId.IsNull && !orderRefId.IsErased)
+                {
+                    try
+                    {
+                        Paso = "DrawOrderTable";
+                        var dot = (DrawOrderTable)tr.GetObject(space.DrawOrderTableId, OpenMode.ForWrite);
+                        dot.MoveAbove(new ObjectIdCollection { hatch.ObjectId }, orderRefId);
+                        ordenConservadoDe = p.ConservarOrdenDe;
+                    }
+                    catch (Autodesk.AutoCAD.Runtime.Exception ex)
+                    {
+                        warnings.Add("conservar_orden_de: no se pudo ajustar el orden de dibujo respecto a '"
+                            + p.ConservarOrdenDe + "' (" + ex.Message + ").");
+                    }
+                }
+
                 Paso = "respuesta";
 
                 string handle = AcadUtil.HandleToString(hatch.Handle);
@@ -882,7 +964,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     ["area"] = PrimitiveSupport.TryNumber(() => hatch.Area),
                     ["n_bucles"] = hatch.NumberOfLoops,
                     ["asociativo"] = ids != null,
+                    ["estilo_islas"] = hatch.HatchStyle.ToString(),
                     ["contorno_handles"] = p.Handles,
+                    ["orden_conservado_de"] = ordenConservadoDe,
                     ["bbox"] = PrimitiveSupport.Box2D(hatch),
                 };
 
@@ -969,6 +1053,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             var tpl = (Hatch)tr.GetObject(templateId, OpenMode.ForRead);
             copiadoDe = AcadUtil.HandleToString(tpl.Handle);
             Color tplColor = tpl.Color;
+            HatchStyle tplStyle = tpl.HatchStyle;
             bool custom = tpl.PatternType == HatchPatternType.CustomDefined;
             if (custom && (p.Scale != null || p.Angle != null))
             {
@@ -1010,6 +1095,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             }
 
             DrawWrite.ApplyByLayer(hatch, db, layer.Id);
+            hatch.HatchStyle = tplStyle;
             if (p.Color != null)
             {
                 EntityColor.Apply(hatch, p.Color);
@@ -1031,11 +1117,13 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 {
                     Paso = "PatternAngle(clone)";
                     hatch.PatternAngle = Angles.ToRadians(p.Angle.Value);
-                    if (hatch.PatternType == HatchPatternType.PreDefined || hatch.PatternType == HatchPatternType.UserDefined)
-                    {
-                        // Como en el caso predefinido: el ángulo se aplica con el patrón asignado y se reconstruyen sus líneas.
-                        hatch.SetHatchPattern(hatch.PatternType, hatch.PatternName);
-                    }
+                }
+
+                if (hatch.PatternType == HatchPatternType.PreDefined || hatch.PatternType == HatchPatternType.UserDefined)
+                {
+                    // Reconstruir las líneas del patrón tras clonar y quitar bucles viejos.
+                    Paso = "RefreshPattern(clone)";
+                    hatch.SetHatchPattern(hatch.PatternType, hatch.PatternName);
                 }
             }
 

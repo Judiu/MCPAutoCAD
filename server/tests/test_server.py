@@ -21,7 +21,7 @@ from mcp import Client
 import mcp_autocad
 from mcp_autocad.client import PipeClient
 from mcp_autocad.discovery import Instance, InstanceSelector
-from mcp_autocad.server import PROTOCOL_VERSION, SERVER_INSTRUCTIONS, build_server
+from mcp_autocad.server import PID_SCHEMA, PROTOCOL_VERSION, SERVER_INSTRUCTIONS, build_server
 
 # Orden exacto del manifest 0.8 (protocol.md §4, 56 herramientas), seguido de las propias del servidor (§7).
 MANIFEST_ORDER = [
@@ -143,7 +143,7 @@ def test_expone_exactamente_las_herramientas() -> None:
         assert {t.name for t in tools} == EXPECTED
         assert len(tools) == len(EXPECTED) == 61  # 56 del manifest + 5 propias
         linea = next(t for t in tools if t.name == "linea")
-        assert linea.input_schema == LINEA_SCHEMA
+        assert linea.input_schema == {**LINEA_SCHEMA, "properties": {**LINEA_SCHEMA["properties"], "pid": PID_SCHEMA}}
         assert linea.description.startswith("Crea una o varias líneas")
 
     run(world.server(), body)
@@ -315,7 +315,7 @@ def test_sin_instancia_publica_manifest_guardado(tmp_path: Path) -> None:
         # El manifest en disco publica sus herramientas en su orden (más las 5 propias).
         assert [t.name for t in tools] == MANIFEST_ORDER + LOCAL_ORDER
         linea = next(t for t in tools if t.name == "linea")
-        assert linea.input_schema == LINEA_SCHEMA
+        assert linea.input_schema == {**LINEA_SCHEMA, "properties": {**LINEA_SCHEMA["properties"], "pid": PID_SCHEMA}}
         res = await c.call_tool("linea", {"inicio": [0, 0], "fin": [1, 0]})
         assert res.is_error and text_of(res) == "AutoCAD no está abierto o el plugin no cargó."
         world.add(18244)
@@ -359,7 +359,7 @@ def _requests(world: World, method: str, pid: int = 18244) -> list[dict[str, Any
 def test_protocol_version_del_servidor() -> None:
     assert PROTOCOL_VERSION == "0.8"
     assert mcp_autocad.PROTOCOL_VERSION == "0.8"
-    assert mcp_autocad.__version__ == "0.8.7"
+    assert mcp_autocad.__version__ == "0.8.8"
     assert len(MANIFEST_ORDER) == 56
 
 
@@ -372,8 +372,9 @@ def test_tools_list_fase1_orden_y_schemas() -> None:
         # Orden del manifest conservado, y las propias del servidor al final.
         assert [t.name for t in tools] == MANIFEST_ORDER + LOCAL_ORDER
         for tool in tools[: len(MANIFEST_ORDER)]:
-            if tool.name != "auditar_archivo":  # el servidor le añade 'origen' (§5H.3)
-                assert tool.input_schema == esperado[tool.name]["inputSchema"], tool.name
+            if tool.name != "auditar_archivo":  # el servidor le añade 'origen' (§5H.3) y 'pid' (Fallo 69)
+                raw = esperado[tool.name]["inputSchema"]
+                assert tool.input_schema == {**raw, "properties": {**raw.get("properties", {}), "pid": PID_SCHEMA}}, tool.name
             assert tool.input_schema.get("additionalProperties") is False, tool.name
             assert tool.description == esperado[tool.name]["description"]
 
@@ -790,8 +791,9 @@ def test_manifest_guardado_publica_56_con_schemas(tmp_path: Path) -> None:
         assert [t.name for t in tools] == MANIFEST_ORDER + LOCAL_ORDER
         assert len(tools) == 61
         for tool in tools[: len(MANIFEST_ORDER)]:
-            if tool.name != "auditar_archivo":  # el servidor le añade 'origen' (§5H.3)
-                assert tool.input_schema == esperado[tool.name]
+            if tool.name != "auditar_archivo":  # el servidor le añade 'origen' (§5H.3) y 'pid' (Fallo 69)
+                raw = esperado[tool.name]
+                assert tool.input_schema == {**raw, "properties": {**raw.get("properties", {}), "pid": PID_SCHEMA}}
         res = await c.call_tool("vista_png", {})
         assert res.is_error and text_of(res) == "AutoCAD no está abierto o el plugin no cargó."
 

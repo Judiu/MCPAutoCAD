@@ -33,6 +33,7 @@ import mcp_autocad.server as server_module
 from mcp_autocad.client import PipeClient
 from mcp_autocad.discovery import Instance
 from mcp_autocad.errors import PluginError
+from mcp_autocad.server import PID_SCHEMA
 
 NO_INSTANCE = "AutoCAD no está abierto o el plugin no cargó."
 R6 = ["pid", "handles", "capa", "capa_creada", "espacio", "insunits", "unidades", "advertencias"]
@@ -137,7 +138,8 @@ def test_tools_list_publica_las_14_de_fase3_con_schema_del_manifest() -> None:
         publicadas = {t.name: t for t in tools}
         for name in HERRAMIENTAS_FASE3:
             tool = publicadas[name]
-            assert tool.input_schema == esperado[name]["inputSchema"], name
+            raw = esperado[name]["inputSchema"]
+            assert tool.input_schema == {**raw, "properties": {**raw.get("properties", {}), "pid": PID_SCHEMA}}, name
             assert tool.input_schema["additionalProperties"] is False, name
             assert tool.description == esperado[name]["description"], name
 

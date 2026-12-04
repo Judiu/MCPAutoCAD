@@ -74,9 +74,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
   ""type"": ""object"",
   ""properties"": {
     ""vertices"": { ""type"": ""array"", ""minItems"": 2, ""maxItems"": 1000, ""items"": " + PrimitiveSupport.PointSchema + @", ""description"": ""Vértices [x, y] en WCS (si traen z se ignora: la polilínea queda en el plano XY). Forma simple: no combinar con polilineas."" },
-    ""cerrada"": { ""type"": ""boolean"", ""default"": false, ""description"": ""true = polilínea cerrada (no repita el primer vértice al final)."" },
+    ""cerrada"": { ""type"": ""boolean"", ""description"": ""true = polilínea cerrada (defecto false; no repita el primer vértice al final)."" },
     ""bulges"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""description"": ""Bulge de cada tramo (misma longitud que vertices): bulges[i] = tramo del vértice i al i+1 (el último, al cierre). 0 = recto; 1 = semicírculo antihorario. Cerrada con 2 vértices: válida si algún bulge ≠ 0 (p. ej. [1, 1] con ancho = DONUT)."" },
-    ""ancho"": { ""type"": ""number"", ""minimum"": 0, ""default"": 0, ""description"": ""Ancho constante en unidades del dibujo (0 = línea fina)."" },
+    ""ancho"": { ""type"": ""number"", ""minimum"": 0, ""description"": ""Ancho constante en unidades del dibujo (0 = línea fina por defecto)."" },
     ""huecos"": " + SchemaHuecos + @",
     ""polilineas"": { ""type"": ""array"", ""minItems"": 1, ""maxItems"": 500, ""items"": " + ItemSchema + @", ""description"": ""Lote: 1 a 500 polilíneas con sus propias vertices/cerrada/bulges/ancho/huecos; todas comparten capa, espacio, color y forzar. No combinar con la forma simple ni desde_archivo. Un solo paso de deshacer; si una falla, no se crea ninguna."" },
     ""desde_archivo"": { ""type"": ""string"", ""minLength"": 5, ""maxLength"": 1000, ""description"": ""Ruta a archivo .json (array o {polilineas: [...]}) con 1 a 500 elementos del mismo esquema que 'polilineas'. Excluyente con 'polilineas' y forma simple."" },
@@ -169,8 +169,10 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             }
 
             bool hasBatch = hasPolilineas || hasArchivo;
-            bool hasSimple = ParamReader.Has(p, "vertices") || ParamReader.Has(p, "cerrada")
-                || ParamReader.Has(p, "bulges") || ParamReader.Has(p, "ancho")
+            bool hasSimple = ParamReader.Has(p, "vertices")
+                || (ParamReader.Has(p, "cerrada") && !PrimitiveSupport.IsFalseBool(p, "cerrada"))
+                || ParamReader.Has(p, "bulges")
+                || (ParamReader.Has(p, "ancho") && !PrimitiveSupport.IsZeroNumber(p, "ancho"))
                 || ParamReader.Has(p, "huecos");
             if (hasBatch && hasSimple)
             {
@@ -512,8 +514,29 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         public const string PointSchema =
             @"{ ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""minItems"": 2, ""maxItems"": 3, ""description"": ""Punto [x, y] o [x, y, z] en WCS (z = 0 si se omite)."" }";
 
+        public const string AngleSchema =
+            @"{ ""type"": ""number"", ""description"": ""Grados, antihorarios desde +X (0 por defecto; se normaliza a [0, 360))."" }";
+
         public const string AngleSchemaDefault0 =
             @"{ ""type"": ""number"", ""default"": 0, ""description"": ""Grados, antihorarios desde +X (cualquier valor finito; se normaliza a [0, 360))."" }";
+
+        /// <summary>True si el campo existe y es exactamente 0 (para ignorar defaults neutros inyectados por clientes en modo lote).</summary>
+        public static bool IsZeroNumber(System.Text.Json.JsonElement obj, string name) =>
+            obj.TryGetProperty(name, out System.Text.Json.JsonElement el)
+            && el.ValueKind == System.Text.Json.JsonValueKind.Number
+            && el.TryGetDouble(out double v)
+            && v == 0.0;
+
+        /// <summary>True si el campo existe y es exactamente false.</summary>
+        public static bool IsFalseBool(System.Text.Json.JsonElement obj, string name) =>
+            obj.TryGetProperty(name, out System.Text.Json.JsonElement el)
+            && el.ValueKind == System.Text.Json.JsonValueKind.False;
+
+        /// <summary>True si el campo existe y es cadena igual a <paramref name="expected"/>.</summary>
+        public static bool IsStringValue(System.Text.Json.JsonElement obj, string name, string expected) =>
+            obj.TryGetProperty(name, out System.Text.Json.JsonElement el)
+            && el.ValueKind == System.Text.Json.JsonValueKind.String
+            && string.Equals(el.GetString(), expected, StringComparison.Ordinal);
 
         /// <summary>Concatena dos listas de nombres de parámetros.</summary>
         public static string[] Concat(string[] a, string[] b)
