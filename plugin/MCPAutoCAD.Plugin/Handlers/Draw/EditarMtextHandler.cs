@@ -24,8 +24,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     {
         private static readonly string[] Allowed =
         {
-            "handle", "handles", "contenido", "contenido_formato", "posicion", "altura", "capa", "estilo", "justificacion",
-            "ancho_columna", "mantener_centro", "forzar", "confirmar", "aceptar_sin_unidades", "aceptar_perdida_campos",
+            "handle", "handles", "contenido", "contenido_formato", "posicion", "altura", "rotacion", "capa", "estilo",
+            "justificacion", "ancho_columna", "mantener_centro", "respuesta", "forzar", "confirmar", "aceptar_sin_unidades",
+            "aceptar_perdida_campos",
         };
 
         /// <summary>
@@ -69,19 +70,21 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""contenido_formato"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 4000, ""description"": ""Contenido MTEXT crudo CON códigos de formato (\\L, \\f…|b1;, \\P, \\S…;, {…}), sin escapar. Solo MTEXT. Se valida: códigos mal formados o llaves desbalanceadas → INVALID_PARAMS. Excluyente con contenido."" },
     ""posicion"": " + PrimitiveSupport.PointSchema + @",
     ""altura"": { ""type"": ""number"", ""exclusiveMinimum"": 0, ""description"": ""Nueva altura del texto en unidades del dibujo (> 0)."" },
+    ""rotacion"": { ""type"": ""number"", ""description"": ""Nueva rotación del texto en grados (cualquier número finito; se normaliza a [0, 360))."" },
     ""capa"": " + DrawWrite.SchemaCapa + @",
     ""estilo"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 255, ""description"": ""Nombre de un estilo de texto existente (sin distinguir mayúsculas). MTEXT y TEXT."" },
     ""justificacion"": { ""type"": ""string"", ""enum"": [""TL"", ""TC"", ""TR"", ""ML"", ""MC"", ""MR"", ""BL"", ""BC"", ""BR"", ""BASE_L"", ""BASE_C"", ""BASE_R""], ""description"": ""Punto de justificación: T/M/B = superior, medio, inferior; L/C/R = izquierda, centro, derecha; BASE_L/BASE_C/BASE_R = línea base (justificación por defecto de TEXT). BL = inferior-izquierda (no es la línea base). En TEXT se traduce a justificación horizontal y vertical."" },
     ""aceptar_perdida_campos"": { ""type"": ""boolean"", ""default"": false, ""description"": ""Campos (FIELD) de la entidad: cambiar su contenido los convierte en texto fijo y se pierde el campo. Sin este true, la llamada se rechaza en esa entidad."" },
     ""ancho_columna"": { ""type"": ""number"", ""minimum"": 0, ""description"": ""Ancho de referencia del MTEXT en unidades de dibujo; 0 = sin ajuste de línea. Solo MTEXT."" },
     ""mantener_centro"": { ""type"": ""boolean"", ""default"": false, ""description"": ""Solo MTEXT, sin posicion: tras los cambios (ancho, justificación, contenido, altura, estilo) mueve el punto de inserción para que el centro del texto quede donde estaba (a lo largo del texto, el de lo visible en texto a 0°; perpendicular, el de la caja) (p. ej. al pasar de 2 a 4 líneas el texto no se sale de su recinto)."" },
+    ""respuesta"": " + PrimitiveSupport.SchemaRespuesta + @",
     ""forzar"": " + DrawWrite.SchemaForzar + @",
     ""confirmar"": " + ModifySupport.SchemaConfirmar + @",
     ""aceptar_sin_unidades"": " + DrawWrite.SchemaAceptarSinUnidades + @"
   },
   ""allOf"": [
     { ""oneOf"": [ { ""required"": [""handle""] }, { ""required"": [""handles""] } ] },
-    { ""anyOf"": [ { ""required"": [""contenido""] }, { ""required"": [""contenido_formato""] }, { ""required"": [""posicion""] }, { ""required"": [""altura""] }, { ""required"": [""capa""] }, { ""required"": [""estilo""] }, { ""required"": [""justificacion""] }, { ""required"": [""ancho_columna""] } ] }
+    { ""anyOf"": [ { ""required"": [""contenido""] }, { ""required"": [""contenido_formato""] }, { ""required"": [""posicion""] }, { ""required"": [""altura""] }, { ""required"": [""rotacion""] }, { ""required"": [""capa""] }, { ""required"": [""estilo""] }, { ""required"": [""justificacion""] }, { ""required"": [""ancho_columna""] } ] }
   ],
   ""additionalProperties"": false
 }");
@@ -98,8 +101,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         private sealed class Params
         {
             public Params(
-                List<string> handles, string? contenido, string? contenidoFormato, Point3? posicion, double? altura, string? capa,
-                string? estilo, string? justificacion, double? anchoColumna, bool mantenerCentro, bool forzar, bool confirmar, bool aceptar, bool perdidaCampos)
+                List<string> handles, string? contenido, string? contenidoFormato, Point3? posicion, double? altura, double? rotacion,
+                string? capa, string? estilo, string? justificacion, double? anchoColumna, bool mantenerCentro, string respuesta,
+                bool forzar, bool confirmar, bool aceptar, bool perdidaCampos)
             {
                 MantenerCentro = mantenerCentro;
                 PerdidaCampos = perdidaCampos;
@@ -108,41 +112,32 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 ContenidoFormato = contenidoFormato;
                 Posicion = posicion;
                 Altura = altura;
+                Rotacion = rotacion;
                 Capa = capa;
                 Estilo = estilo;
                 Justificacion = justificacion;
                 AnchoColumna = anchoColumna;
+                Respuesta = respuesta;
                 Forzar = forzar;
                 Confirmar = confirmar;
                 AceptarSinUnidades = aceptar;
             }
 
             public List<string> Handles { get; }
-
             public string? Contenido { get; }
-
             public string? ContenidoFormato { get; }
-
             public Point3? Posicion { get; }
-
             public double? Altura { get; }
-
+            public double? Rotacion { get; }
             public string? Capa { get; }
-
             public string? Estilo { get; }
-
             public string? Justificacion { get; }
-
             public double? AnchoColumna { get; }
-
             public bool MantenerCentro { get; }
-
+            public string Respuesta { get; }
             public bool Forzar { get; }
-
             public bool Confirmar { get; }
-
             public bool AceptarSinUnidades { get; }
-
             public bool PerdidaCampos { get; }
 
             /// <summary>true si la llamada cambia el contenido (contenido o contenido_formato).</summary>
@@ -196,6 +191,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             }
 
             double? altura = ParamReader.OptionalNumber(p, "altura", 0, double.PositiveInfinity, exclusiveMin: true);
+            double? rotRaw = PrimitiveSupport.OptionalFinite(p, "rotacion");
+            double? rotacion = rotRaw == null ? null : Angles.Normalize360(rotRaw.Value);
             string? capa = ParamReader.OptionalString(p, "capa", 1, 255);
             if (capa != null)
             {
@@ -206,13 +203,14 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             string? justificacion = ParamReader.OptionalEnum(p, "justificacion", Justificaciones);
             double? ancho = ParamReader.OptionalNumber(p, "ancho_columna", 0, double.PositiveInfinity);
 
-            if (contenido == null && formato == null && posicion == null && altura == null && capa == null
-                && estilo == null && justificacion == null && ancho == null)
+            if (contenido == null && formato == null && posicion == null && altura == null && rotacion == null
+                && capa == null && estilo == null && justificacion == null && ancho == null)
             {
                 throw ToolException.InvalidParams(
-                    "debe indicar al menos uno de: contenido, contenido_formato, posicion, altura, capa, estilo, justificacion, ancho_columna");
+                    "debe indicar al menos uno de: contenido, contenido_formato, posicion, altura, rotacion, capa, estilo, justificacion, ancho_columna");
             }
 
+            string respuesta = PrimitiveSupport.ReadRespuesta(p);
             bool forzar = ParamReader.OptionalBool(p, "forzar") ?? false;
             bool confirmar = ParamReader.OptionalBool(p, "confirmar") ?? false;
             bool aceptar = ParamReader.OptionalBool(p, "aceptar_sin_unidades") ?? false;
@@ -223,7 +221,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 throw ToolException.InvalidParams("mantener_centro y posicion son incompatibles: posicion fija el punto de inserción");
             }
 
-            return new Params(handles, contenido, formato, posicion, altura, capa, estilo, justificacion, ancho, mantener, forzar, confirmar, aceptar, perdida);
+            return new Params(handles, contenido, formato, posicion, altura, rotacion, capa, estilo, justificacion, ancho, mantener, respuesta, forzar, confirmar, aceptar, perdida);
         }
 
         public object Execute(JsonElement parameters, ExecutionContext ctx)
@@ -331,7 +329,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 tr.Commit();
 
                 Dictionary<string, object?> primera = resultados[0];
-                return new Dictionary<string, object?>(StringComparer.Ordinal)
+                var resp = new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
                     ["pid"] = pid,
                     ["handles"] = p.Handles,
@@ -344,11 +342,22 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     ["insunits"] = ins,
                     ["unidades"] = UnitsTable.Name(ins),
                     ["advertencias"] = warnings,
-                    ["antes"] = primera["antes"],
-                    ["despues"] = primera["despues"],
-                    ["resultados"] = resultados,
                     ["origen_texto"] = "contenido_del_plano",
                 };
+                if (p.Respuesta == PrimitiveSupport.RespuestaCompleta)
+                {
+                    if (resultados.Count == 1)
+                    {
+                        resp["antes"] = primera["antes"];
+                        resp["despues"] = primera["despues"];
+                    }
+                    else
+                    {
+                        resp["resultados"] = resultados;
+                    }
+                }
+
+                return resp;
             }
         }
 
@@ -516,6 +525,11 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 mt.TextHeight = p.Altura.Value;
             }
 
+            if (p.Rotacion != null)
+            {
+                mt.Rotation = Angles.ToRadians(p.Rotacion.Value);
+            }
+
             if (p.Posicion != null)
             {
                 mt.Location = AcadUtil.ToPoint3d(p.Posicion.Value);
@@ -563,6 +577,11 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             if (p.Altura != null)
             {
                 dt.Height = p.Altura.Value;
+            }
+
+            if (p.Rotacion != null)
+            {
+                dt.Rotation = Angles.ToRadians(p.Rotacion.Value);
             }
 
             if (p.Posicion != null)
@@ -678,6 +697,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 d["contenido"] = mt.Contents;
                 d["posicion"] = AcadUtil.ToArray(mt.Location);
                 d["altura"] = mt.TextHeight;
+                d["rotacion"] = AcadUtil.NumberOrNull(Angles.Normalize360(AcadUtil.ToDegrees(mt.Rotation)));
                 d["estilo"] = mt.TextStyleName;
                 d["justificacion"] = CodeOfAttachment(mt.Attachment);
                 d["ancho_columna"] = mt.Width;
@@ -689,6 +709,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 bool base0 = dt.HorizontalMode == TextHorizontalMode.TextLeft && dt.VerticalMode == TextVerticalMode.TextBase;
                 d["posicion"] = AcadUtil.ToArray(base0 ? dt.Position : dt.AlignmentPoint);
                 d["altura"] = dt.Height;
+                d["rotacion"] = AcadUtil.NumberOrNull(Angles.Normalize360(AcadUtil.ToDegrees(dt.Rotation)));
                 d["estilo"] = dt.TextStyleName;
                 d["justificacion"] = CodeOfModes(dt.HorizontalMode, dt.VerticalMode);
             }

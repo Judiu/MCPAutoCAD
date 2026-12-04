@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Text.Json;
 using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.Colors;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
 using MCPAutoCAD.GeometryCore;
@@ -26,7 +27,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     /// </summary>
     internal sealed class CotaHandler : IToolHandler
     {
-        public const int MaxItems = 100;
+        public const int MaxItems = 500;
         public const string Lineal = "lineal";
         public const string Alineada = "alineada";
         public const string CoincidentPoints = "p2: coincide con p1";
@@ -36,9 +37,17 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         private const double CoincidenceTol = 1e-9;
 
         private static readonly string[] Tipos = { Lineal, Alineada };
-        private static readonly string[] Own = { "tipo", "p1", "p2", "posicion_linea", "rotacion", "estilo", "texto_sustituto", "escala_global" };
-        private static readonly string[] Batch = { "cotas" };
-        private static readonly string[] ItemAllowed = { "tipo", "p1", "p2", "posicion_linea", "rotacion", "estilo", "texto_sustituto", "escala_global" };
+        private static readonly string[] Own =
+        {
+            "tipo", "p1", "p2", "posicion_linea", "rotacion", "estilo", "texto_sustituto", "escala_global",
+            "fondo_texto", "transparencia", "posicion_texto", "dimtmove", "tolerancia_eje_grados",
+        };
+        private static readonly string[] Batch = { "cotas", "desde_archivo" };
+        private static readonly string[] ItemAllowed =
+        {
+            "tipo", "p1", "p2", "posicion_linea", "rotacion", "estilo", "texto_sustituto", "escala_global",
+            "fondo_texto", "transparencia", "posicion_texto", "dimtmove", "tolerancia_eje_grados",
+        };
         private static readonly string[] Allowed = PrimitiveSupport.Concat(
             PrimitiveSupport.Concat(Own, Batch),
             PrimitiveSupport.Concat(DrawWrite.CommonParams, PrimitiveSupport.RespuestaParam));
@@ -46,16 +55,19 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         public string Name => "cota";
 
         public string Description =>
-            "ESCRIBE en el dibujo: crea una cota lineal (horizontal/vertical/rotada según 'rotacion') o alineada entre p1 y p2 " +
-            "con la línea de cota por 'posicion_linea', o un lote (cotas: 1 a 100) en un solo paso de deshacer. En cotas " +
-            "alineadas AutoCAD proyecta 'posicion_linea' perpendicularmente sobre la cota (use bbox para verificar). Usa el " +
-            "estilo indicado o el actual, y la capa del concepto 'cotas' del estándar LPS si no se da otra.";
+            "ESCRIBE en el dibujo: crea una cota lineal o alineada entre p1 y p2, o un lote (cotas: 1 a 500, o desde_archivo: ruta .json) " +
+            "en un solo paso de deshacer. Admite fondo_texto (DIMTFILL), transparencia, posicion_texto independiente (dimtmove) y " +
+            "tolerancia_eje_grados (convierte alineadas casi horizontales/verticales en rotadas exactas para texto uniforme). " +
+            "En cotas alineadas AutoCAD proyecta 'posicion_linea' perpendicularmente sobre la cota (use bbox para verificar).";
 
         public bool RequiresDocument => true;
 
         public bool IsWrite => true;
 
         public bool RunsOnPipeThread => false;
+
+        private const string SchemaTransparenciaCota =
+            @"{ ""anyOf"": [ { ""type"": ""number"", ""minimum"": 0, ""maximum"": 90 }, { ""type"": ""string"", ""enum"": [""porcapa"", ""porbloque""] } ], ""description"": ""Transparencia de la entidad en % (0–90), 'porcapa' o 'porbloque'."" }";
 
         private const string ItemSchema = @"{
         ""type"": ""object"",
@@ -67,7 +79,12 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
           ""rotacion"": { ""type"": ""number"", ""default"": 0 },
           ""estilo"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 255 },
           ""escala_global"": { ""type"": ""number"", ""exclusiveMinimum"": 0 },
-          ""texto_sustituto"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 500 }
+          ""texto_sustituto"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 500 },
+          ""fondo_texto"": " + DimTextFillUtil.SchemaProperty + @",
+          ""transparencia"": " + SchemaTransparenciaCota + @",
+          ""posicion_texto"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""minItems"": 2, ""maxItems"": 3 },
+          ""dimtmove"": " + DimTextFillUtil.SchemaDimtmove + @",
+          ""tolerancia_eje_grados"": { ""type"": ""number"", ""minimum"": 0, ""maximum"": 5 }
         },
         ""required"": [""p1"", ""p2"", ""posicion_linea""],
         ""additionalProperties"": false
@@ -76,15 +93,21 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         public JsonElement InputSchema { get; } = Schema.Parse(@"{
   ""type"": ""object"",
   ""properties"": {
-    ""tipo"": { ""type"": ""string"", ""enum"": [""lineal"", ""alineada""], ""description"": ""'lineal' = RotatedDimension (dirección fijada por 'rotacion'); 'alineada' = AlignedDimension paralela a p1-p2. En modo lote ('cotas') actúa como valor por defecto."" },
-    ""p1"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""minItems"": 2, ""maxItems"": 3, ""description"": ""Origen de la primera línea de referencia [x, y] o [x, y, z] (WCS). Forma simple: no combinar con cotas."" },
+    ""tipo"": { ""type"": ""string"", ""enum"": [""lineal"", ""alineada""], ""description"": ""'lineal' = RotatedDimension (dirección fijada por 'rotacion'); 'alineada' = AlignedDimension paralela a p1-p2. En modo lote ('cotas'/'desde_archivo') actúa como valor por defecto."" },
+    ""p1"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""minItems"": 2, ""maxItems"": 3, ""description"": ""Origen de la primera línea de referencia [x, y] o [x, y, z] (WCS). Forma simple: no combinar con cotas/desde_archivo."" },
     ""p2"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""minItems"": 2, ""maxItems"": 3, ""description"": ""Origen de la segunda línea de referencia; distinto de p1."" },
     ""posicion_linea"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""minItems"": 2, ""maxItems"": 3, ""description"": ""Punto por el que pasa la línea de cota."" },
     ""rotacion"": { ""type"": ""number"", ""default"": 0, ""description"": ""Solo tipo 'lineal': dirección de la línea de cota en grados (0 = horizontal, 90 = vertical)."" },
     ""estilo"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 255, ""description"": ""Nombre de un estilo de cota existente (sin distinguir mayúsculas); si no existe, NOT_FOUND con la lista de estilos disponibles (data.disponibles). Por defecto, el actual. En lote actúa como valor por defecto."" },
     ""escala_global"": { ""type"": ""number"", ""exclusiveMinimum"": 0, ""description"": ""Escala global (DIMSCALE) de la cota, como override de la del estilo (> 0). En lote actúa como valor por defecto."" },
     ""texto_sustituto"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 500, ""description"": ""Texto literal que sustituye a la medida; '<>' representa la medida real (p. ej. '<> m')."" },
-    ""cotas"": { ""type"": ""array"", ""minItems"": 1, ""maxItems"": 100, ""items"": " + ItemSchema + @", ""description"": ""Modo lote (excluyente con p1/p2/posicion_linea/rotacion/texto_sustituto): 1 a 100 cotas creadas en un solo paso de deshacer, compartiendo capa, espacio, forzar y respuesta. Cada elemento hereda tipo, estilo y escala_global de la raíz si los omite."" },
+    ""fondo_texto"": " + DimTextFillUtil.SchemaProperty + @",
+    ""transparencia"": " + SchemaTransparenciaCota + @",
+    ""posicion_texto"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""minItems"": 2, ""maxItems"": 3, ""description"": ""Posición explícita [x, y(, z)] para el texto de la cota (fija dimtmove=2 salvo que se indique otro)."" },
+    ""dimtmove"": " + DimTextFillUtil.SchemaDimtmove + @",
+    ""tolerancia_eje_grados"": { ""type"": ""number"", ""minimum"": 0, ""maximum"": 5, ""description"": ""En cotas 'alineada': si p1-p2 está a <= tolerancia de horizontal/vertical (p. ej. 0.5°), crea RotatedDimension a 0°/90° manteniendo orientación uniforme del texto. En lote actúa como defecto."" },
+    ""cotas"": { ""type"": ""array"", ""minItems"": 1, ""maxItems"": 500, ""items"": " + ItemSchema + @", ""description"": ""Modo lote (excluyente con p1/p2/posicion_linea/rotacion/texto_sustituto y desde_archivo): 1 a 500 cotas en un solo paso de deshacer, heredando tipo, estilo, escala_global, fondo_texto, transparencia, dimtmove y tolerancia_eje_grados de la raíz."" },
+    ""desde_archivo"": { ""type"": ""string"", ""minLength"": 5, ""maxLength"": 1000, ""description"": ""Ruta a archivo .json (array o {cotas: [...]}) con 1 a 500 elementos del mismo esquema que 'cotas'. Excluyente con 'cotas' y forma simple."" },
     ""capa"": " + DrawWrite.SchemaCapa + @",
     ""espacio"": " + DrawWrite.SchemaEspacio + @",
     ""forzar"": " + DrawWrite.SchemaForzar + @",
@@ -112,7 +135,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
 
         private sealed class CotaItem
         {
-            public CotaItem(string tipo, Point3 p1, Point3 p2, Point3 linea, double rotacion, string? estilo, string? texto, double? escala)
+            public CotaItem(
+                string tipo, Point3 p1, Point3 p2, Point3 linea, double rotacion, string? estilo, string? texto, double? escala,
+                DimTextFillSpec? fondoTexto, Transparency? transparencia, Point3? posicionTexto, int? dimtmove, double toleranciaEje)
             {
                 Tipo = tipo;
                 P1 = p1;
@@ -122,6 +147,11 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 Estilo = estilo;
                 Texto = texto;
                 Escala = escala;
+                FondoTexto = fondoTexto;
+                Transparencia = transparencia;
+                PosicionTexto = posicionTexto;
+                Dimtmove = dimtmove;
+                ToleranciaEje = toleranciaEje;
             }
 
             public string Tipo { get; }
@@ -134,6 +164,11 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
 
             /// <summary>escala_global: override DIMSCALE de la cota; null = la del estilo.</summary>
             public double? Escala { get; }
+            public DimTextFillSpec? FondoTexto { get; }
+            public Transparency? Transparencia { get; }
+            public Point3? PosicionTexto { get; }
+            public int? Dimtmove { get; }
+            public double ToleranciaEje { get; }
         }
 
         private sealed class CotaParams
@@ -158,52 +193,66 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         private static CotaParams Parse(JsonElement p)
         {
             ParamReader.RequireObject(p, Allowed);
-            bool hasBatch = ParamReader.Has(p, "cotas");
+            bool hasCotas = ParamReader.Has(p, "cotas");
+            bool hasArchivo = ParamReader.Has(p, "desde_archivo");
+            if (hasCotas && hasArchivo)
+            {
+                throw ToolException.InvalidParams("cotas y desde_archivo son excluyentes: indique uno u otro");
+            }
+
+            bool hasBatch = hasCotas || hasArchivo;
             bool hasSimpleOnly = ParamReader.Has(p, "p1") || ParamReader.Has(p, "p2")
                 || ParamReader.Has(p, "posicion_linea") || ParamReader.Has(p, "rotacion")
-                || ParamReader.Has(p, "texto_sustituto");
+                || ParamReader.Has(p, "texto_sustituto") || ParamReader.Has(p, "posicion_texto");
             if (hasBatch && hasSimpleOnly)
             {
                 throw ToolException.InvalidParams(
-                    "cotas: no se puede combinar con p1, p2, posicion_linea, rotacion o texto_sustituto (tipo, estilo y escala_global sí sirven como defecto)");
+                    "cotas/desde_archivo: no se puede combinar con p1, p2, posicion_linea, rotacion, texto_sustituto o posicion_texto (tipo, estilo, escala_global, fondo_texto, transparencia, dimtmove y tolerancia_eje_grados sí sirven como defecto)");
             }
 
             string? defTipo = ParamReader.Has(p, "tipo") ? ParamReader.OptionalEnum(p, "tipo", Tipos) : null;
             string? defEstilo = ParamReader.OptionalString(p, "estilo", 1, 255);
             double? defEscala = ParamReader.OptionalNumber(p, "escala_global", 0, double.PositiveInfinity, exclusiveMin: true);
+            DimTextFillSpec? defFondo = DimTextFillUtil.ParseOptional(p);
+            Transparency? defTransp = ParseTransparencyOpt(p);
+            int? defDimtmove = DimTextFillUtil.ParseDimtmove(p);
+            double? defTol = ParamReader.OptionalNumber(p, "tolerancia_eje_grados", 0, 5);
 
             var items = new List<CotaItem>();
             if (hasBatch)
             {
-                JsonElement arr = p.GetProperty("cotas");
+                JsonElement arr = hasCotas
+                    ? p.GetProperty("cotas")
+                    : BatchFileLoader.LoadArray(ParamReader.RequiredText(p, "desde_archivo", 5, 1000), "cotas");
+                string batchLabel = hasCotas ? "cotas" : "desde_archivo";
                 if (arr.ValueKind != JsonValueKind.Array)
                 {
-                    throw ToolException.InvalidParams("cotas: debe ser un array de 1 a 100 objetos {p1, p2, posicion_linea, ...}");
+                    throw ToolException.InvalidParams(batchLabel + ": debe ser un array de 1 a " + MaxItems + " objetos {p1, p2, posicion_linea, ...}");
                 }
 
                 int n = arr.GetArrayLength();
                 if (n < 1 || n > MaxItems)
                 {
-                    throw ToolException.InvalidParams("cotas: debe tener entre 1 y 100 elementos");
+                    throw ToolException.InvalidParams(batchLabel + ": debe tener entre 1 y " + MaxItems + " elementos");
                 }
 
                 int i = 0;
                 foreach (JsonElement el in arr.EnumerateArray())
                 {
-                    string prefix = "cotas[" + i.ToString(CultureInfo.InvariantCulture) + "].";
+                    string prefix = batchLabel + "[" + i.ToString(CultureInfo.InvariantCulture) + "].";
                     if (el.ValueKind != JsonValueKind.Object)
                     {
                         throw ToolException.InvalidParams(prefix.TrimEnd('.') + ": debe ser un objeto {p1, p2, posicion_linea, ...}");
                     }
 
                     ParamReader.RejectUnknown(el, ItemAllowed, prefix);
-                    items.Add(ParseItem(el, prefix, defTipo, defEstilo, defEscala));
+                    items.Add(ParseItem(el, prefix, defTipo, defEstilo, defEscala, defFondo, defTransp, defDimtmove, defTol ?? 0.0));
                     i++;
                 }
             }
             else
             {
-                items.Add(ParseItem(p, "", null, null, null));
+                items.Add(ParseItem(p, "", null, null, null, null, null, null, 0.0));
             }
 
             DrawWrite.Common common = DrawWrite.ReadCommon(p, Concepto);
@@ -212,7 +261,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         }
 
         private static CotaItem ParseItem(
-            JsonElement src, string prefix, string? defTipo, string? defEstilo, double? defEscala)
+            JsonElement src, string prefix, string? defTipo, string? defEstilo, double? defEscala,
+            DimTextFillSpec? defFondo, Transparency? defTransp, int? defDimtmove, double defTol)
         {
             try
             {
@@ -253,13 +303,41 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 double? escala = ParamReader.Has(src, "escala_global")
                     ? ParamReader.OptionalNumber(src, "escala_global", 0, double.PositiveInfinity, exclusiveMin: true)
                     : defEscala;
-                return new CotaItem(tipo, p1, p2, linea, rotacion, estilo, texto, escala);
+                DimTextFillSpec? fondo = ParamReader.Has(src, "fondo_texto") ? DimTextFillUtil.ParseOptional(src) : defFondo;
+                Transparency? transp = ParamReader.Has(src, "transparencia") ? ParseTransparencyOpt(src) : defTransp;
+                Point3? posTexto = ParamReader.OptionalPoint(src, "posicion_texto");
+                int? dimtmove = ParamReader.Has(src, "dimtmove") ? DimTextFillUtil.ParseDimtmove(src) : defDimtmove;
+                double tolEje = ParamReader.Has(src, "tolerancia_eje_grados")
+                    ? ParamReader.OptionalNumber(src, "tolerancia_eje_grados", 0, 5) ?? 0.0
+                    : defTol;
+                return new CotaItem(tipo, p1, p2, linea, rotacion, estilo, texto, escala, fondo, transp, posTexto, dimtmove, tolEje);
             }
             catch (ToolException ex) when (prefix.Length > 0 && ex.Code == ErrorCodes.InvalidParams)
             {
                 string detalle = ex.ExtraData.TryGetValue("detalle", out object? d) ? d?.ToString() ?? "" : "";
                 throw ToolException.InvalidParams(prefix + detalle);
             }
+        }
+
+        private static Transparency? ParseTransparencyOpt(JsonElement p)
+        {
+            if (!p.TryGetProperty("transparencia", out JsonElement trEl) || trEl.ValueKind == JsonValueKind.Null)
+            {
+                return null;
+            }
+
+            if (trEl.ValueKind == JsonValueKind.String)
+            {
+                string word = (trEl.GetString() ?? "").Trim().ToLowerInvariant();
+                if (word == "porcapa") return new Transparency(TransparencyMethod.ByLayer);
+                if (word == "porbloque") return new Transparency(TransparencyMethod.ByBlock);
+            }
+            else if (trEl.ValueKind == JsonValueKind.Number && trEl.TryGetDouble(out double pct) && EntityPropertyRules.IsTransparencyPercent(pct))
+            {
+                return new Transparency(EntityPropertyRules.AlphaFromPercent(pct));
+            }
+
+            throw ToolException.InvalidParams("transparencia: debe ser un número entre 0 y 90 (%), porcapa o porbloque");
         }
 
         public object Execute(JsonElement parameters, ExecutionContext ctx)
@@ -393,8 +471,19 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     Point3d b = AcadUtil.ToPoint3d(item.P2);
                     Point3d l = AcadUtil.ToPoint3d(item.Linea);
 
-                    Dimension dim = string.Equals(item.Tipo, Lineal, StringComparison.Ordinal)
-                        ? new RotatedDimension(Normalize360(item.Rotacion) * Math.PI / 180.0, a, b, l, dimText, styleInfo.Id)
+                    bool useRotated = string.Equals(item.Tipo, Lineal, StringComparison.Ordinal);
+                    double rotDeg = item.Rotacion;
+                    string effectiveTipo = item.Tipo;
+                    if (!useRotated && item.ToleranciaEje > 0.0
+                        && DimStyleRules.TryResolveNearAxisRotation(item.P1, item.P2, item.ToleranciaEje, out double snappedRot))
+                    {
+                        useRotated = true;
+                        rotDeg = snappedRot;
+                        effectiveTipo = Lineal;
+                    }
+
+                    Dimension dim = useRotated
+                        ? new RotatedDimension(Normalize360(rotDeg) * Math.PI / 180.0, a, b, l, dimText, styleInfo.Id)
                         : new AlignedDimension(a, b, l, dimText, styleInfo.Id);
 
                     DrawWrite.ApplyByLayer(dim, db, layer.Id);
@@ -419,6 +508,33 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                         else
                         {
                             dim.Dimscale = item.Escala.Value;   // override de esta cota (después del estilo)
+                        }
+                    }
+
+                    if (item.FondoTexto != null)
+                    {
+                        DimTextFillUtil.Apply(dim, item.FondoTexto);
+                    }
+
+                    if (item.Transparencia is { } transp)
+                    {
+                        dim.Transparency = transp;
+                    }
+
+                    int? effectiveDimtmove = item.Dimtmove ?? (item.PosicionTexto.HasValue ? 2 : (int?)null);
+                    if (effectiveDimtmove.HasValue)
+                    {
+                        dim.Dimtmove = effectiveDimtmove.Value;
+                    }
+
+                    if (item.PosicionTexto is { } posT)
+                    {
+                        Point3d? savedLine = DimTextFillUtil.ReadDimLinePoint(dim);
+                        dim.UsingDefaultTextPosition = false;
+                        dim.TextPosition = AcadUtil.ToPoint3d(posT);
+                        if (savedLine.HasValue && (effectiveDimtmove ?? 0) >= 1)
+                        {
+                            DimTextFillUtil.WriteDimLinePoint(dim, savedLine.Value);
                         }
                     }
 
@@ -463,7 +579,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     entidades.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
                     {
                         ["handle"] = handle,
-                        ["tipo"] = item.Tipo,
+                        ["tipo"] = effectiveTipo,
                         ["medida"] = measurement,
                         ["estilo"] = styleInfo.Name,
                         ["texto"] = item.Texto ?? "",

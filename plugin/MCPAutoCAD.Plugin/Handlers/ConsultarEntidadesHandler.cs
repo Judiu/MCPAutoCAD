@@ -22,7 +22,7 @@ namespace MCPAutoCAD.Plugin.Handlers
         private static readonly string[] Allowed =
         {
             "espacio", "bloque", "tipos", "capas", "bbox", "modo_bbox", "coordenadas_bbox", "insercion",
-            "limit", "cursor", "resumen", "solo_handles",
+            "vertices_completos", "limit", "cursor", "resumen", "solo_handles",
         };
 
         public string Name => "consultar_entidades";
@@ -52,6 +52,7 @@ namespace MCPAutoCAD.Plugin.Handlers
     ""modo_bbox"": { ""type"": ""string"", ""enum"": [""interseca"", ""dentro""], ""default"": ""interseca"", ""description"": ""Solo con bbox. interseca (defecto): la caja de la entidad toca o corta la ventana. dentro: la extensión geométrica entera de la entidad está dentro de la ventana (bordes incluidos); las que solo cruzan el borde se excluyen. Entidades sin caja no entran en ninguno de los dos modos."" },
     ""coordenadas_bbox"": { ""type"": ""string"", ""enum"": [""wcs"", ""bloque""], ""description"": ""Solo con bloque y bbox. 'wcs' aplica el BlockTransform de la inserción única (o de 'insercion'); 'bloque' evalúa bbox directamente en coordenadas locales del bloque. Si se omite: usa WCS con inserción única/indicada o local del bloque con aviso si hay 0 o varias."" },
     ""insercion"": { ""type"": ""string"", ""pattern"": ""^[0-9A-Fa-f]{1,16}$"", ""description"": ""Solo con bloque y bbox. Handle de un INSERT específico del bloque para interpretar bbox en WCS cuando hay varias inserciones."" },
+    ""vertices_completos"": { ""type"": ""boolean"", ""default"": false, ""description"": ""true: devuelve todos los vértices aunque una polilínea tenga más de 50 vértices (por defecto devuelve vertices: null con aviso)."" },
     ""limit"": " + ParamReader.SchemaLimit + @",
     ""cursor"": " + ParamReader.SchemaCursor + @",
     ""resumen"": { ""type"": ""boolean"", ""default"": false, ""description"": ""true: solo conteos (total, por_tipo, por_capa); no admite cursor ni solo_handles. Úselo primero cuando haya cientos o miles de entidades para no exceder el tamaño de respuesta."" },
@@ -94,6 +95,7 @@ namespace MCPAutoCAD.Plugin.Handlers
             public string ModoBbox = EntityFilter.BboxModeIntersects;
             public string? CoordenadasBbox;
             public string? Insercion;
+            public bool VerticesCompletos;
             public int Limit;
             public int Start;
             public bool Resumen;
@@ -113,6 +115,7 @@ namespace MCPAutoCAD.Plugin.Handlers
                 Bbox = ParamReader.OptionalBbox(p, "bbox"),
                 CoordenadasBbox = ParamReader.OptionalEnum(p, "coordenadas_bbox", new[] { "wcs", "bloque" }),
                 Insercion = ParamReader.OptionalHandle(p, "insercion")?.ToUpperInvariant(),
+                VerticesCompletos = ParamReader.OptionalBool(p, "vertices_completos") ?? false,
                 Limit = ParamReader.Limit(p),
                 Start = ParamReader.OptionalCursor(p),
                 Resumen = ParamReader.OptionalBool(p, "resumen") ?? false,
@@ -302,11 +305,28 @@ namespace MCPAutoCAD.Plugin.Handlers
                 }
                 else
                 {
+                    int maxVerts = q.VerticesCompletos ? int.MaxValue : EntityFormatter.CompactMaxVertices;
                     (int count, string? next) = ParamReader.Slice(total, q.Start, q.Limit);
                     var rows = new List<Dictionary<string, object?>>(count);
+                    int omittedVerts = 0;
                     for (int i = q.Start; i < q.Start + count; i++)
                     {
-                        rows.Add(q.SoloHandles ? FormatHandleOnly(matched[i], tr) : Format(matched[i], tr));
+                        Dictionary<string, object?> row = q.SoloHandles
+                            ? FormatHandleOnly(matched[i], tr)
+                            : Format(matched[i], tr, maxVerts);
+                        if (row.TryGetValue("vertices_omitidos", out object? ov) && ov is true)
+                        {
+                            omittedVerts++;
+                        }
+
+                        rows.Add(row);
+                    }
+
+                    if (omittedVerts > 0)
+                    {
+                        extraWarnings.Add(
+                            omittedVerts + " polilínea(s) tienen más de " + EntityFormatter.CompactMaxVertices
+                            + " vértices y devuelven vertices: null; pase vertices_completos: true o consulte con propiedades.");
                     }
 
                     result["entidades"] = rows;
@@ -459,13 +479,13 @@ namespace MCPAutoCAD.Plugin.Handlers
             };
         }
 
-        private static Dictionary<string, object?> Format(ObjectId id, Transaction tr)
+        private static Dictionary<string, object?> Format(ObjectId id, Transaction tr, int maxVertices)
         {
             try
             {
                 if (tr.GetObject(id, OpenMode.ForRead, false) is Entity ent)
                 {
-                    return EntityFormatter.Compact(ent, tr);
+                    return EntityFormatter.Compact(ent, tr, maxVertices);
                 }
             }
             catch (Autodesk.AutoCAD.Runtime.Exception)

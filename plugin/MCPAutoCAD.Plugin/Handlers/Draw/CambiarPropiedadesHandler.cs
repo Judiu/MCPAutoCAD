@@ -35,7 +35,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
 
         private static readonly string[] Allowed = PrimitiveSupport.Concat(
             PrimitiveSupport.Concat(Own, EntityColor.ParamNames),
-            CleanWrite.CommonParams);
+            PrimitiveSupport.Concat(CleanWrite.CommonParams, PrimitiveSupport.RespuestaParam));
 
         private const string KeyColor = "color";
         private const string KeyTipo = "tipo_linea";
@@ -70,7 +70,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""grosor"": { ""anyOf"": [ { ""type"": ""number"", ""enum"": [0, 0.05, 0.09, 0.13, 0.15, 0.18, 0.2, 0.25, 0.3, 0.35, 0.4, 0.5, 0.53, 0.6, 0.7, 0.8, 0.9, 1, 1.06, 1.2, 1.4, 1.58, 2, 2.11] }, { ""type"": ""string"", ""enum"": [""porcapa"", ""porbloque"", ""defecto""] } ], ""description"": ""Grosor en mm (valores válidos de AutoCAD), 'porcapa', 'porbloque' o 'defecto'."" },
     ""transparencia"": { ""anyOf"": [ { ""type"": ""number"", ""minimum"": 0, ""maximum"": 90 }, { ""type"": ""string"", ""enum"": [""porcapa"", ""porbloque""] } ], ""description"": ""Transparencia en % (0–90; 0 = opaco) o 'porcapa' / 'porbloque'."" },
     ""confirmar"": " + CleanWrite.SchemaConfirmar + @",
-    ""preview"": " + CleanWrite.SchemaPreview + @"
+    ""preview"": " + CleanWrite.SchemaPreview + @",
+    ""respuesta"": " + PrimitiveSupport.SchemaRespuesta + @"
   },
   ""required"": [""handles""],
   ""additionalProperties"": false
@@ -92,7 +93,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""detalle"": { ""type"": ""array"", ""items"": { ""type"": ""object"" }, ""description"": ""Antes y después por entidad (hasta 50)."" },
     ""detalle_truncado"": { ""type"": ""boolean"" }
   },
-  ""required"": [""pid"", ""preview"", ""escrito"", ""handles"", ""n"", ""n_usuario"", ""n_cambian"", ""n_sin_cambio"", ""espacio"", ""capas"", ""pedido"", ""resumen"", ""detalle"", ""detalle_truncado"", ""insunits"", ""unidades"", ""advertencias""]
+  ""required"": [""pid"", ""preview"", ""escrito"", ""n"", ""n_usuario"", ""n_cambian"", ""n_sin_cambio"", ""espacio"", ""capas"", ""pedido"", ""insunits"", ""unidades"", ""advertencias""]
 }");
 
         /// <summary>Tipo de línea pedido: nombre, o "porcapa" / "porbloque".</summary>
@@ -141,16 +142,18 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
 
         private sealed class Params
         {
-            public Params(List<string> handles, Props props, CleanWrite.Common common)
+            public Params(List<string> handles, Props props, CleanWrite.Common common, string respuesta)
             {
                 Handles = handles;
                 Props = props;
                 Common = common;
+                Respuesta = respuesta;
             }
 
             public List<string> Handles { get; }
             public Props Props { get; }
             public CleanWrite.Common Common { get; }
+            public string Respuesta { get; }
         }
 
         public void ValidateParams(JsonElement parameters) => Parse(parameters);
@@ -161,7 +164,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             List<string> handles = ParamReader.RequiredHandles(p, "handles", 1, EntityPropertyRules.MaxHandles);
             Props props = ParseProps(p);
             CleanWrite.Common common = CleanWrite.ReadCommon(p);
-            return new Params(handles, props, common);
+            string respuesta = PrimitiveSupport.ReadRespuesta(p);
+            return new Params(handles, props, common, respuesta);
         }
 
         /// <summary>Lee color/tipo_linea/escala_tipo_linea/grosor/transparencia desde <paramref name="p"/> (sin AutoCAD).</summary>
@@ -416,7 +420,6 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             }
 
             Dictionary<string, object?> r = CleanWrite.Response(pid, mode, ins, warnings);
-            r["handles"] = handles;
             r["n"] = n;
             r["n_usuario"] = res.NUsuario;
             r["n_cambian"] = cambian;
@@ -424,9 +427,22 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             r["espacio"] = res.Espacio;
             r["capas"] = res.Capas;
             r["pedido"] = pedido;
-            r["resumen"] = resumen;
-            r["detalle"] = detalle;
-            r["detalle_truncado"] = n > MaxDetail;
+            if (p.Respuesta == PrimitiveSupport.RespuestaCompleta)
+            {
+                r["handles"] = handles;
+                r["resumen"] = resumen;
+                r["detalle"] = detalle;
+                r["detalle_truncado"] = n > MaxDetail;
+            }
+            else if (p.Respuesta == PrimitiveSupport.RespuestaResumen)
+            {
+                r["resumen"] = resumen;
+            }
+            else
+            {
+                r["handles"] = handles;
+            }
+
             return r;
         }
 

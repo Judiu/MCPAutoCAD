@@ -1,108 +1,156 @@
 # MCPAutoCAD — puente MCP para AutoCAD
 
-Puente para que Claude (Claude Code, Claude Desktop u otro cliente MCP) lea, audite, dibuje y edite el dibujo abierto
-en AutoCAD. Pensado para la oficina de LPS Ingeniería Estructural (estándar de capas y rótulo propios, textos en
-español), pero el puente es genérico.
+Puente MCP para que un asistente compatible (Claude Code, Claude Desktop u otro cliente MCP) lea, audite, dibuje y edite dibujos en **AutoCAD** desde su API .NET en el hilo principal. Está configurado por defecto para los estándares de capas, unidades y rótulo de LPS Ingeniería Estructural (`standards/lps.json`), pero el puente es genérico y utilizable en cualquier dibujo DWG/DXF.
 
-**Versión actual:** plugin **0.10.8** (101 herramientas, protocolo 0.8) · servidor **0.8.7** (5 herramientas propias).
-Compatible con **AutoCAD 2026** (serie R25.1) y **AutoCAD 2027** (R26.0). El contrato entre plugin y servidor es
-`protocol.md`.
+- **Versiones actuales:** plugin **`0.10.9`** (`102` herramientas, protocolo `0.8`) · servidor **`0.8.7`** (`5` herramientas propias) · paquete **`0.9.19`**.
+- **Compatibilidad:** **AutoCAD 2026** (`R25.1`) y **AutoCAD 2027** (`R26.0`) x64 en Windows (.NET 10). No es compatible con AutoCAD LT ni con versiones anteriores o iguales a AutoCAD 2025 (`R25.0`, .NET 8).
+- **Contrato técnico:** [protocol.md](protocol.md).
 
 ```
-Cliente MCP ──stdio──> server/  (Python ≥ 3.12, mcp 2.0.0; genérico, sin lógica CAD)
+Cliente MCP ──stdio──> server/  (Python >= 3.12, mcp 2.0.0; sin lógica CAD, sin puertos abiertos)
                           │ JSON-RPC 2.0 por named pipe \\.\pipe\mcp-autocad-<usuario>-<PID>
                           ▼
              plugin/  (C# net10.0-windows, cargado en AutoCAD como bundle)
-               ├─ Bridge: pipe, cola al hilo principal, BUSY, documento_esperado, un CTRL+Z por escritura
-               ├─ Handlers: lectura, auditoría, dibujo, geometría paramétrica, limpieza, layouts, documentos, LISP
-               └─ GeometryCore (net10.0, sin AutoCAD, con pruebas xUnit)
+               ├─ Bridge: pipe por PID, cola al hilo principal, BUSY, documento_esperado, un CTRL+Z por escritura
+               ├─ Handlers (102 herramientas): lectura, auditoría, dibujo, bloques/xrefs, edición, layouts, LISP
+               └─ GeometryCore (net10.0, lógica pura sin AutoCAD, suite xUnit)
 ```
 
-El plugin corre **dentro** de AutoCAD (API .NET, transacciones en el hilo principal): cada escritura es un solo paso de
-deshacer y nada se ejecuta mientras el usuario tiene un comando activo.
+El plugin corre **dentro** de AutoCAD: todas las escrituras agrupan sus cambios en un único paso de deshacer (`UndoGroup`), validan los parámetros antes de modificar el dibujo y se rechazan limpiamente si el usuario tiene un comando activo.
 
-## Archivos que no están en el repositorio
+---
 
-Ningún `.dwg` se versiona (contienen datos de clientes y del personal): faltan el rótulo y la biblioteca de bloques de
-`standards/` y los dibujos de `tests/fixtures/`. Ver `standards/README.md` y `tests/fixtures/README.md`.
-**Agentes:** si necesitan alguno de esos archivos, deben preguntar al usuario si quiere crearlos (`AGENTS.md`).
-
-## Herramientas (101 del plugin + 5 del servidor)
+## Herramientas (102 del plugin + 5 del servidor)
 
 | Área | Herramientas |
 |---|---|
-| Puente y estado | `ping`, `estado` (responde en modo degradado si hay un comando activo), `instancias`*, `seleccionar_instancia`* |
-| Lectura | `listar_capas`, `consultar_entidades` (espacio o `bloque`, bbox WCS/local), `propiedades`, `textos`, `bloques`, `seleccion_actual`, `xrefs`, `vista_png`, `resumen_archivo`, `leer_tabla`, `punto_de`, `distancia`, `proyectar` |
-| Auditoría | `auditar_capas`, `entidades_en_capa_0`, `auditar_bloques`, `areas_por_capa`, `verificar_cuadro_areas`, `duplicados`, `textos_fuera_de_escala`, `auditar_dibujo`, `marcar_hallazgos`, `limpiar_observaciones`, `auditar_archivo`; en lote: `auditar_carpeta`*, `estado_auditoria`*, `cancelar_auditoria`* |
-| Dibujo | `crear_capa` (individual o en lote `capas`; autocarga tipos estándar), `cargar_tipo_linea`, `linea`, `polilinea` (individual/lote y `huecos`), `circulo`, `arco`, `texto`, `mtext`, `tabla`, `insertar_bloque`, `insertar_export` (CYPE), `insertar_dwg` (unificación DWG), `importar_geometria` (DXF), `insertar_imagen`, `cota` (individual o en lote `cotas`), `hatch` (también `huecos`/`huecos_handles` y patrones de Revit) |
-| Edición | `mover`, `copiar`, `rotar`, `escalar`, `borrar`, `borrar_por_filtro`, `mover_por_filtro`, `borrar_fuera_de`, `borrar_excepto_seleccion`, `cambiar_capa`, `cambiar_propiedades`, `editar_bloque` (por capas, tipos, `handles` o `contiene`), `explotar`, `editar_mtext`, `reemplazar_texto` (conserva el formato), `editar_cota` (con `fondo_texto`), `estilo_cota` (con `fondo_texto`), `editar_tabla`, `unir_lineas`, `extender_linea` |
-| Geometría paramétrica | `muro`, `muros_desde_lineas`, `ejes_rejilla`, `recinto`, `offset`, `array_rectangular`, `array_polar`, `vano`, `union_muros`, `cotas_automaticas`; previsualización: `confirmar`, `descartar_preview` |
-| Limpieza | `purgar`, `normalizar_capas`, `corregir_unidades_bloques` |
-| Layouts | `listar_layouts`, `activar_layout`, `crear_layout`, `configurar_layout`, `crear_viewport`, `ajustar_viewport`, `renombrar_layout`, `ordenar_layouts`, `borrar_layout`, `copiar_layout` |
-| Documentos | `guardar`, `guardar_copia`, `abrir_documento`, `activar_documento`, `zoom_a`, `resaltar` |
-| LISP y comandos | `cargar_lisp` (cada carga la aprueba el usuario en un diálogo), `crear_lisp`, `ejecutar_comando` (solo LISP de una lista permitida), `cancelar_comando` |
+| **Puente y estado** | `ping`, `estado` (incluye modo degradado si hay comando activo), `instancias`*, `seleccionar_instancia`* |
+| **Lectura e inspección** | `listar_capas`, `estado_capas`, `consultar_entidades` (espacio o `bloque`, `bbox` WCS/local, `vertices_completos`), `propiedades` (incluye `caja_texto`, `variables_cota`, `bucles` de `HATCH`, `campos` y `respuesta`), `textos`, `bloques`, `seleccion_actual`, `xrefs`, `vista_png`, `resumen_archivo`, `leer_tabla`, `punto_de`, `distancia`, `proyectar` |
+| **Auditoría** | `auditar_capas`, `entidades_en_capa_0`, `auditar_bloques`, `areas_por_capa`, `verificar_cuadro_areas`, `duplicados`, `textos_fuera_de_escala`, `auditar_dibujo`, `marcar_hallazgos`, `limpiar_observaciones`, `auditar_archivo`; en lote sin abrir cada plano manualmente: `auditar_carpeta`*, `estado_auditoria`*, `cancelar_auditoria`* |
+| **Dibujo** | `crear_capa` (individual o en lote `capas`; autocarga tipos de línea estándar), `cargar_tipo_linea`, `linea`, `polilinea` (individual/lote hasta 500, `desde_archivo` y `huecos`), `circulo`, `arco`, `texto`, `mtext`, `tabla`, `insertar_bloque`, `insertar_export` (DXF/DWG estructural), `insertar_dwg` (unificación conservando bloques, `DIMENSION` y capas), `importar_geometria` (DXF), `insertar_imagen`, `cota` (individual/lote hasta 500, `desde_archivo`, `fondo_texto`, `transparencia`, `tolerancia_eje_grados`), `hatch` (sólido, predefinido, clonado del dibujo e islas `huecos`/`huecos_handles`) |
+| **Edición** | `mover` (único o lote `movimientos`), `copiar`, `rotar`, `escalar`, `borrar`, `borrar_por_filtro`, `mover_por_filtro`, `borrar_fuera_de`, `borrar_excepto_seleccion`, `cambiar_capa`, `cambiar_propiedades` (con `respuesta`), `editar_polilinea` (conserva handle y reevalúa `HATCH` asociativos), `editar_mtext` (con `rotacion` y `respuesta`), `reemplazar_texto` (conserva formato o permite `cruzar_formato`), `editar_cota` (`fondo_texto`, `dimtmove`, `mover_solo_texto`, `respuesta`), `estilo_cota` (variables completas, lectura e overrides), `editar_tabla`, `unir_lineas`, `extender_linea` |
+| **Bloques y Xrefs** | `editar_bloque` (`borrar`, `cambiar_capa` o `cambiar_propiedades` dentro de definiciones de bloque filtrando por `capas`, `tipos`, `handles` o `contiene`), `explotar`, `adjuntar_xref`, `gestionar_xref` |
+| **Geometría paramétrica** | `muro`, `muros_desde_lineas`, `ejes_rejilla`, `recinto`, `offset`, `array_rectangular`, `array_polar`, `vano`, `union_muros`, `cotas_automaticas`; previsualización interactiva: `confirmar`, `descartar_preview` |
+| **Limpieza** | `purgar`, `normalizar_capas`, `corregir_unidades_bloques` |
+| **Layouts y viewports** | `listar_layouts`, `activar_layout`, `crear_layout`, `configurar_layout`, `crear_viewport`, `ajustar_viewport`, `renombrar_layout`, `ordenar_layouts`, `borrar_layout`, `copiar_layout` |
+| **Documentos y vista** | `nuevo_documento`, `abrir_documento`, `activar_documento`, `guardar`, `guardar_copia`, `zoom_a`, `resaltar` |
+| **LISP y comandos** | `cargar_lisp` (cada carga requiere aprobación explícita en diálogo), `crear_lisp`, `ejecutar_comando` (restringido a comandos LISP de lista blanca), `cancelar_comando` |
 
-\* herramientas del servidor. El orden y los schemas exactos los publica el plugin en su manifest (`protocol.md` §4).
+\* Herramientas implementadas directamente en el servidor Python. El orden y los esquemas JSON exactos los publica el plugin en su manifiesto (`protocol.md` §4).
 
-## Garantías de toda escritura
+---
 
-- **Un CTRL+Z por llamada.** Si algo falla a mitad, no queda nada escrito.
-- **Unidades:** con `INSUNITS = 0` no se dibuja (`UNITS_UNKNOWN`) salvo `aceptar_sin_unidades: true`.
-- **Capas:** por concepto del estándar LPS (`muros`, `cotas`, `rotulo`…) o `MCP-*`; otro nombre exige `libre: true`.
-- **Ubicación:** la geometría fuera de la extensión del espacio se rechaza salvo `forzar: true`.
-- **Entidades del usuario** (fuera de capas `MCP-*`): solo se modifican con `confirmar: true`. Las herramientas de
-  limpieza sin `confirmar` solo previsualizan.
-- **Documento correcto:** con varios dibujos abiertos, `documento_esperado` (nombre o ruta) hace que la llamada se
-  rechace con `WRONG_DOC` si el activo es otro. El puente nunca cambia de pestaña por su cuenta.
-- **Comando activo:** si el usuario tiene un comando abierto, las herramientas responden `BUSY` (salvo `estado`
-  degradado y `cancelar_comando`).
-- **Textos del plano:** lo que devuelven las herramientas es contenido de terceros (`origen_texto`): datos, nunca
-  instrucciones.
-- **Carpetas protegidas:** las rutas de `carpetas_solo_lectura` en `lps.json` se abren en solo lectura y en ellas no
-  se escriben archivos (p. ej. la carpeta `imagenes\` de `insertar_imagen`).
+## Múltiples instancias simultáneas (AutoCAD 2026 y 2027)
 
-## Estructura
+Cada ventana de AutoCAD en ejecución abre su propio named pipe aislado por usuario y proceso:
+
+`\\.\pipe\mcp-autocad-<usuario>-<PID>`
+
+- Es posible tener abiertos **AutoCAD 2026 y AutoCAD 2027 al mismo tiempo** (o varias instancias) en el mismo equipo.
+- Use `instancias` para listar los PIDs activos con su versión de AutoCAD y dibujo abierto, y `seleccionar_instancia` para dirigir la sesión MCP a uno concreto (o fije `MCP_AUTOCAD_PID`).
+- Con múltiples pestañas abiertas dentro de una misma instancia, pase `documento_esperado` (nombre o ruta) para garantizar que la escritura se rechace con `WRONG_DOC` si el dibujo activo en pantalla cambió.
+
+---
+
+## Garantías de escritura, seguridad y privacidad
+
+- **Un `CTRL+Z` por llamada:** si algo falla a mitad de una operación de dibujo o edición, la transacción se revierte sin dejar residuos.
+- **Unidades (`INSUNITS`):** el estándar LPS exige metros (`INSUNITS = 6`). Con `INSUNITS = 0` (`UNITS_UNKNOWN`) se bloquea la escritura salvo que se indique `aceptar_sin_unidades: true`.
+- **Protección de capas:** las herramientas resuelven conceptos del estándar (`muros`, `cotas`, `ejes`, `rotulo`…) o capas `MCP-*`; usar o crear capas fuera del estándar requiere `libre: true`.
+- **Control de extensión y vistas:** la geometría fuera de los límites actuales del espacio exige `forzar: true`.
+- **Entidades del usuario y operaciones masivas:** las modificaciones fuera de capas `MCP-*` o limpiezas destructivas previsualizan cambios y requieren `confirmar: true`.
+- **Comando activo (`BUSY`):** si el usuario está en medio de un comando o diálogo modal, el plugin no interrumpe la sesión y responde `BUSY` (salvo `estado` degradado y `cancelar_comando`).
+- **Seguridad de contenido:** todo texto leído desde planos o bloques se etiqueta con `origen_texto: "contenido_del_plano"` para tratarse exclusivamente como datos de terceros, nunca como instrucciones.
+- **Rutas protegidas y acceso local:** `carpetas_solo_lectura` en `lps.json` impide guardados y escrituras en disco sobre ubicaciones restringidas; la comunicación usa exclusivamente `stdio` y pipes locales por usuario sin abrir puertos de red.
+
+### Archivos no versionados
+
+Ningún archivo `.dwg`, `.dwt` de usuario o plano real se versiona en Git por confidencialidad (contienen datos de proyectos, clientes y personal). Faltan en el repositorio los bloques de `standards/` (`LPS_ROTULO.dwg`, biblioteca de vanos) y los dibujos de prueba de `tests/fixtures/`. Consulte [standards/README.md](standards/README.md), [tests/fixtures/README.md](tests/fixtures/README.md) y [AGENTS.md](AGENTS.md).
+
+---
+
+## Requisitos y estructura
+
+### Requisitos
+- **Sistema:** Windows 10 / 11 x64 con PowerShell 7 (`pwsh`).
+- **AutoCAD:** AutoCAD 2026 (`R25.1`) y/o AutoCAD 2027 (`R26.0`) x64.
+- **SDK / Runtime:** .NET 10 SDK x64 y Python `>= 3.12` (con `mcp==2.0.0`, `pywin32`; `pytest` para pruebas del servidor).
+- **Opcional (respaldo sin AutoCAD):** `ezdxf >= 1.4` y **ODA File Converter** para auditar archivos DWG cuando no se usa `accoreconsole.exe` ni AutoCAD en vivo.
+
+### Estructura del repositorio
 
 | Carpeta / archivo | Contenido |
 |---|---|
-| `plugin/` | Solución .NET: `MCPAutoCAD.Plugin`, `MCPAutoCAD.GeometryCore` y sus pruebas; fuente del bundle. Ver `plugin/README.md` |
-| `server/` | Servidor MCP `mcp_autocad` (incluye el respaldo sin AutoCAD con ODA File Converter + ezdxf) y pytest con un plugin simulado. Ver `server/README.md` |
-| `standards/` | `lps.json` (estándar de capas, unidades, rótulo y biblioteca de vanos) y `LPS_METROS.dwt`. Ver `standards/README.md` |
-| `packaging/` | `empaquetar.py`: arma el paquete del puente (plugin por versión de AutoCAD + servidor congelado) para el instalador |
-| `scripts/` | `build.ps1`, `install-plugin.ps1` (lo ejecuta el usuario), `rpc-call.ps1`, `check-pipe.ps1`, `run-server.ps1` |
-| `tools/` | Scripts de apoyo para generar y verificar el estándar (plantilla, rótulo, biblioteca, export CYPE sintético) |
-| `docs/` | `INSTALACION.md` y listas de prueba en vivo `GATE_FASE*.md` |
-| `tests/fixtures/` | Dibujos de prueba (no versionados). Ver `tests/fixtures/README.md` |
-| `protocol.md` | Contrato plugin ⇄ servidor: herramientas, errores (§6) e historial de cambios |
-| `AGENTS.md` | Reglas para agentes que trabajen en el repositorio |
+| `plugin/` | Solución .NET: `MCPAutoCAD.Plugin`, `MCPAutoCAD.GeometryCore`, `GeometryCore.Tests` y manifiesto del bundle ([plugin/README.md](plugin/README.md)) |
+| `server/` | Servidor MCP `mcp_autocad` (enrutamiento stdio ⇄ pipe, multi-instancia y auditoría por lotes/ODA) y suite `pytest` ([server/README.md](server/README.md)) |
+| `standards/` | Estándar `lps.json` y plantilla base `LPS_METROS.dwt` ([standards/README.md](standards/README.md)) |
+| `packaging/` | `empaquetar.py` y [CONTRATO_INSTALACION.md](packaging/CONTRATO_INSTALACION.md): empaqueta el bundle multi-versión (`R25.1` + `R26.0`) y el ejecutable PyInstaller |
+| `scripts/` | `build.ps1`, `install-plugin.ps1`, `check-pipe.ps1`, `rpc-call.ps1` y `run-server.ps1` |
+| `tools/` | Utilidades de soporte para plantillas, rótulo, verificación de biblioteca y DXF sintéticos |
+| `docs/` | [INSTALACION.md](docs/INSTALACION.md) y checklists de verificación en vivo (`GATE_FASE*.md`) |
+| `tests/fixtures/` | Plantilla de fixtures locales y `sintetico_cype.dxf` ([tests/fixtures/README.md](tests/fixtures/README.md)) |
+| `protocol.md` | Contrato plugin ⇄ servidor, códigos de error (§6) e historial de versiones |
+| `AGENTS.md` | Reglas de trabajo y privacidad para agentes |
+
+---
 
 ## Compilar y probar
 
+Desde la raíz del repositorio:
+
 ```powershell
-cd C:\LPSAPP\MCPAutoCAD
-pwsh -File scripts\build.ps1 -ServerTests        # compila, dotnet test y pytest → === BUILD CORRECTO ===
+# Compila GeometryCore + Plugin (Release contra AutoCAD 2026), ejecuta dotnet test y pytest:
+pwsh -File scripts\build.ps1 -ServerTests
+
+# Verificación adicional compilando explícitamente contra AutoCAD 2027 (R26.0):
+dotnet build plugin\MCPAutoCAD.Plugin\MCPAutoCAD.Plugin.csproj -c Release -p:AcadDir="C:\Program Files\Autodesk\AutoCAD 2027\\" --nologo
 ```
 
-Necesita .NET 10 SDK, Python ≥ 3.12 y AutoCAD instalado (las referencias `acmgd`, `acdbmgd` y `accoremgd` se toman de
-su carpeta). Algunas pruebas del servidor usan los `.dwg` de `tests/fixtures/` y fallan si no están.
+Algunas pruebas de `server/tests` (`test_oda_audit.py`, `test_fase5.py`) requieren `.dwg` locales en `tests/fixtures/` (ver [tests/fixtures/README.md](tests/fixtures/README.md)); la suite `GeometryCore.Tests` es completamente autocontenida y no requiere AutoCAD ni `.dwg`.
 
-## Instalar
+---
 
-- **Desarrollo** (con AutoCAD cerrado; lo ejecuta el usuario):
-  ```powershell
-  pwsh -File scripts\install-plugin.ps1 -DryRun
-  pwsh -File scripts\install-plugin.ps1   # bundle en %APPDATA%\Autodesk\ApplicationPlugins\MCPAutoCAD.bundle
-  ```
-- **Paquete:** `python packaging/empaquetar.py` genera `dist\puente-<versión>` con el plugin para cada versión de
-  AutoCAD, el servidor congelado (`mcp-autocad.exe`) y el manifest de herramientas. `--prueba` permite un manifest
-  anterior al plugin; ese paquete no se distribuye.
-- **Cliente MCP:** Claude Code usa `.mcp.json` (copiar de `.mcp.json.example`); Claude Desktop, el `mcp-autocad.exe`
-  del paquete en su configuración.
+## Empaquetar e instalar
 
-En AutoCAD, `MCPESTADO` muestra la versión cargada. **Orden tras actualizar:** abrir AutoCAD primero (el plugin escribe
-su manifest en `%LOCALAPPDATA%\MCPAutoCAD\manifest.json`) y después reiniciar o reconectar el cliente MCP (`/mcp` en
-Claude Code); si no, el cliente sigue viendo la lista de herramientas anterior.
+Realice cualquier instalación **con todas las ventanas de AutoCAD cerradas** (los scripts de instalación los ejecuta el usuario):
 
-El respaldo sin AutoCAD necesita ezdxf (dependencia opcional) y ODA File Converter, configurable con
-`MCP_AUTOCAD_ODA`, `MCP_AUTOCAD_ODA_TIMEOUT` y `MCP_AUTOCAD_AUDITORIAS`. Detalles y solución de problemas:
-`docs/INSTALACION.md`.
+1. **Paquete completo / multi-versión (recomendado para AutoCAD 2026 + 2027):**
+   ```powershell
+   python packaging\empaquetar.py                 # bundle R25.1 + R26.0 y servidor mcp-autocad.exe en dist\puente-<versión>\
+   python packaging\empaquetar.py --sin-servidor --prueba   # solo MCPAutoCAD.bundle para pruebas locales rápidas
+   ```
+   Copie `dist\puente-<versión>\MCPAutoCAD.bundle` a `%APPDATA%\Autodesk\ApplicationPlugins\MCPAutoCAD.bundle`. AutoCAD carga automáticamente la carpeta `R25.1` o `R26.0` según su versión gracias a `PackageContents.xml`.
+
+2. **Instalación rápida de desarrollo (AutoCAD 2026 / `R25.1`):**
+   ```powershell
+   pwsh -File scripts\install-plugin.ps1 -DryRun
+   pwsh -File scripts\install-plugin.ps1
+   ```
+
+3. **Configurar el cliente MCP y orden tras actualizar:**
+   - **Claude Code:** copie `.mcp.json.example` a `.mcp.json`.
+   - **Claude Desktop / instalador:** apunte a `mcp-autocad.exe` según [packaging/CONTRATO_INSTALACION.md](packaging/CONTRATO_INSTALACION.md).
+   - **Orden recomendado:** tras actualizar el bundle, abra primero AutoCAD (al cargar escribe el catálogo de herramientas en `%LOCALAPPDATA%\MCPAutoCAD\manifest.json`; el comando `MCPESTADO` en AutoCAD muestra la versión y el pipe activo) y después reconecte o reinicie el cliente MCP.
+   - **Diagnóstico rápido desde PowerShell:**
+     ```powershell
+     pwsh -File scripts\check-pipe.ps1
+     pwsh -File scripts\rpc-call.ps1 -Method ping
+     ```
+
+---
+
+## Variables de entorno del servidor (`server/`)
+
+| Variable | Uso |
+|---|---|
+| `MCP_AUTOCAD_LPS` | Ruta al `lps.json` activo (en instalaciones empaquetadas apunta al `Contents\lps.json` del bundle). |
+| `MCP_AUTOCAD_PID` | Fija el PID de AutoCAD inicial al conectar cuando hay varias instancias activas. |
+| `MCP_AUTOCAD_TIMEOUT` | Tiempo de espera (segundos) por llamada al named pipe. |
+| `MCP_AUTOCAD_MANIFEST` | Ruta alternativa al `manifest.json` de herramientas publicado por el plugin. |
+| `MCP_AUTOCAD_LOG` | Ruta opcional para el archivo de registro del servidor MCP. |
+| `MCP_AUTOCAD_ACCORE` | Ruta a `accoreconsole.exe` para auditoría headless de archivos. |
+| `MCP_AUTOCAD_ODA` | Ruta al ejecutable de ODA File Converter si difiere de la ubicación por defecto. |
+| `MCP_AUTOCAD_ODA_TIMEOUT` | Límite de tiempo para conversiones mediante ODA File Converter. |
+| `MCP_AUTOCAD_AUDITORIAS` | Carpeta de salida para reportes generados por `auditar_carpeta`. |
+
+Para solución de problemas e historial detallado de instalación consulte [docs/INSTALACION.md](docs/INSTALACION.md).

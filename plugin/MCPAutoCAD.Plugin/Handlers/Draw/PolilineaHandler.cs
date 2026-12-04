@@ -21,10 +21,10 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     internal sealed class PolilineaHandler : IToolHandler
     {
         /// <summary>Máximo de polilíneas por lote.</summary>
-        public const int MaxItems = 100;
+        public const int MaxItems = 500;
 
         private static readonly string[] Own = { "vertices", "cerrada", "bulges", "ancho", "huecos" };
-        private static readonly string[] Batch = { "polilineas" };
+        private static readonly string[] Batch = { "polilineas", "desde_archivo" };
         private static readonly string[] ItemAllowed = { "vertices", "cerrada", "bulges", "ancho", "huecos" };
         private static readonly string[] Allowed = PrimitiveSupport.Concat(
             PrimitiveSupport.Concat(Own, Batch),
@@ -78,7 +78,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""bulges"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""description"": ""Bulge de cada tramo (misma longitud que vertices): bulges[i] = tramo del vértice i al i+1 (el último, al cierre). 0 = recto; 1 = semicírculo antihorario. Cerrada con 2 vértices: válida si algún bulge ≠ 0 (p. ej. [1, 1] con ancho = DONUT)."" },
     ""ancho"": { ""type"": ""number"", ""minimum"": 0, ""default"": 0, ""description"": ""Ancho constante en unidades del dibujo (0 = línea fina)."" },
     ""huecos"": " + SchemaHuecos + @",
-    ""polilineas"": { ""type"": ""array"", ""minItems"": 1, ""maxItems"": 100, ""items"": " + ItemSchema + @", ""description"": ""Lote: 1 a 100 polilíneas con sus propias vertices/cerrada/bulges/ancho/huecos; todas comparten capa, espacio, color y forzar. No combinar con la forma simple. Un solo paso de deshacer; si una falla, no se crea ninguna."" },
+    ""polilineas"": { ""type"": ""array"", ""minItems"": 1, ""maxItems"": 500, ""items"": " + ItemSchema + @", ""description"": ""Lote: 1 a 500 polilíneas con sus propias vertices/cerrada/bulges/ancho/huecos; todas comparten capa, espacio, color y forzar. No combinar con la forma simple ni desde_archivo. Un solo paso de deshacer; si una falla, no se crea ninguna."" },
+    ""desde_archivo"": { ""type"": ""string"", ""minLength"": 5, ""maxLength"": 1000, ""description"": ""Ruta a archivo .json (array o {polilineas: [...]}) con 1 a 500 elementos del mismo esquema que 'polilineas'. Excluyente con 'polilineas' y forma simple."" },
     ""capa"": " + DrawWrite.SchemaCapa + @",
     ""espacio"": " + DrawWrite.SchemaEspacio + @",
     ""forzar"": " + DrawWrite.SchemaForzar + @",
@@ -160,34 +161,44 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         private static Params Parse(JsonElement p)
         {
             ParamReader.RequireObject(p, Allowed);
-            bool hasBatch = ParamReader.Has(p, "polilineas");
+            bool hasPolilineas = ParamReader.Has(p, "polilineas");
+            bool hasArchivo = ParamReader.Has(p, "desde_archivo");
+            if (hasPolilineas && hasArchivo)
+            {
+                throw ToolException.InvalidParams("polilineas y desde_archivo son excluyentes: indique uno u otro");
+            }
+
+            bool hasBatch = hasPolilineas || hasArchivo;
             bool hasSimple = ParamReader.Has(p, "vertices") || ParamReader.Has(p, "cerrada")
                 || ParamReader.Has(p, "bulges") || ParamReader.Has(p, "ancho")
                 || ParamReader.Has(p, "huecos");
             if (hasBatch && hasSimple)
             {
-                throw ToolException.InvalidParams("polilineas: no se puede combinar con vertices, cerrada, bulges, ancho o huecos");
+                throw ToolException.InvalidParams("polilineas/desde_archivo: no se puede combinar con vertices, cerrada, bulges, ancho o huecos");
             }
 
             var items = new List<Item>();
             if (hasBatch)
             {
-                JsonElement arr = p.GetProperty("polilineas");
+                JsonElement arr = hasPolilineas
+                    ? p.GetProperty("polilineas")
+                    : BatchFileLoader.LoadArray(ParamReader.RequiredText(p, "desde_archivo", 5, 1000), "polilineas");
+                string batchLabel = hasPolilineas ? "polilineas" : "desde_archivo";
                 if (arr.ValueKind != JsonValueKind.Array)
                 {
-                    throw ToolException.InvalidParams("polilineas: debe ser un array de 1 a 100 objetos {vertices, ...}");
+                    throw ToolException.InvalidParams(batchLabel + ": debe ser un array de 1 a " + MaxItems + " objetos {vertices, ...}");
                 }
 
                 int n = arr.GetArrayLength();
                 if (n < 1 || n > MaxItems)
                 {
-                    throw ToolException.InvalidParams("polilineas: debe tener entre 1 y 100 elementos");
+                    throw ToolException.InvalidParams(batchLabel + ": debe tener entre 1 y " + MaxItems + " elementos");
                 }
 
                 int i = 0;
                 foreach (JsonElement el in arr.EnumerateArray())
                 {
-                    string prefix = "polilineas[" + i.ToString(CultureInfo.InvariantCulture) + "].";
+                    string prefix = batchLabel + "[" + i.ToString(CultureInfo.InvariantCulture) + "].";
                     if (el.ValueKind != JsonValueKind.Object)
                     {
                         throw ToolException.InvalidParams(prefix.TrimEnd('.') + ": debe ser un objeto {vertices, ...}");

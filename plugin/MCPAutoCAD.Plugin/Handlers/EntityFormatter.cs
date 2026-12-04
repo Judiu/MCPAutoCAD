@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
+using MCPAutoCAD.GeometryCore.Draw;
 
 namespace MCPAutoCAD.Plugin.Handlers
 {
@@ -18,6 +19,9 @@ namespace MCPAutoCAD.Plugin.Handlers
 
         /// <summary>Formato compacto §5B.0: campos comunes + campos del tipo (nada más).</summary>
         public static Dictionary<string, object?> Compact(Entity e, Transaction tr) => Build(e, tr, CompactMaxVertices, full: false);
+
+        /// <summary>Formato compacto con límite explícito de vértices (p. ej. int.MaxValue con vertices_completos).</summary>
+        public static Dictionary<string, object?> Compact(Entity e, Transaction tr, int maxVertices) => Build(e, tr, maxVertices, full: false);
 
         /// <summary>Formato completo §5B.2: compacto sin límite de vértices + propiedades generales + extras por tipo.</summary>
         public static Dictionary<string, object?> Full(Entity e, Transaction tr) => Build(e, tr, int.MaxValue, full: true);
@@ -160,7 +164,7 @@ namespace MCPAutoCAD.Plugin.Handlers
                 case "DIMENSION":
                     if (e is Dimension dim)
                     {
-                        AddDimension(d, dim, full);
+                        AddDimension(d, dim, tr, full);
                     }
 
                     break;
@@ -168,16 +172,7 @@ namespace MCPAutoCAD.Plugin.Handlers
                 case "HATCH":
                     if (e is Hatch h)
                     {
-                        d["patron"] = Try(() => h.PatternName);
-                        d["area"] = Num(() => h.Area);
-                        d["n_bucles"] = Try<object?>(() => h.NumberOfLoops);
-                        d["solido"] = Try<object?>(() => h.IsSolidFill);
-                        if (full)
-                        {
-                            d["asociativo"] = Try<object?>(() => h.Associative);
-                            d["escala"] = Num(() => h.PatternScale);
-                            d["angulo"] = Num(() => AcadUtil.ToDegrees(h.PatternAngle));
-                        }
+                        AddHatch(d, h, tr, full);
                     }
 
                     break;
@@ -266,6 +261,7 @@ namespace MCPAutoCAD.Plugin.Handlers
             else
             {
                 d["vertices"] = null;
+                d["vertices_omitidos"] = true;
             }
 
             if (full)
@@ -421,7 +417,7 @@ namespace MCPAutoCAD.Plugin.Handlers
             }
         }
 
-        private static void AddDimension(Dictionary<string, object?> d, Dimension dim, bool full)
+        private static void AddDimension(Dictionary<string, object?> d, Dimension dim, Transaction tr, bool full)
         {
             d["subtipo"] = dim.GetType().Name;
             d["medida"] = Num(() => dim.Measurement);
@@ -433,6 +429,7 @@ namespace MCPAutoCAD.Plugin.Handlers
             }
 
             var points = new List<double[]?>();
+            double[]? dimLinePoint = null;
             try
             {
                 switch (dim)
@@ -440,12 +437,14 @@ namespace MCPAutoCAD.Plugin.Handlers
                     case AlignedDimension al:
                         points.Add(AcadUtil.PointOrNull(al.XLine1Point));
                         points.Add(AcadUtil.PointOrNull(al.XLine2Point));
-                        points.Add(AcadUtil.PointOrNull(al.DimLinePoint));
+                        dimLinePoint = AcadUtil.PointOrNull(al.DimLinePoint);
+                        points.Add(dimLinePoint);
                         break;
                     case RotatedDimension ro:
                         points.Add(AcadUtil.PointOrNull(ro.XLine1Point));
                         points.Add(AcadUtil.PointOrNull(ro.XLine2Point));
-                        points.Add(AcadUtil.PointOrNull(ro.DimLinePoint));
+                        dimLinePoint = AcadUtil.PointOrNull(ro.DimLinePoint);
+                        points.Add(dimLinePoint);
                         break;
                     case RadialDimension ra:
                         points.Add(AcadUtil.PointOrNull(ra.Center));
@@ -464,8 +463,286 @@ namespace MCPAutoCAD.Plugin.Handlers
             }
 
             d["puntos_definicion"] = points;
+            d["posicion_linea"] = dimLinePoint;
             d["posicion_texto"] = Try(() => AcadUtil.PointOrNull(dim.TextPosition));
             d["fondo_texto"] = Try(() => Draw.DimTextFillUtil.SafeDescribe(() => dim.Dimtfill, () => dim.Dimtfillclr));
+            d["variables_cota"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["dimscale"] = Num(() => dim.Dimscale),
+                ["dimtxt"] = Num(() => dim.Dimtxt),
+                ["dimasz"] = Num(() => dim.Dimasz),
+                ["dimsd1"] = Try<bool?>(() => dim.Dimsd1),
+                ["dimsd2"] = Try<bool?>(() => dim.Dimsd2),
+                ["dimse1"] = Try<bool?>(() => dim.Dimse1),
+                ["dimse2"] = Try<bool?>(() => dim.Dimse2),
+                ["dimtad"] = Try(() => DimStyleRules.DescribeDimtad(dim.Dimtad)),
+                ["dimgap"] = Num(() => dim.Dimgap),
+                ["dimtmove"] = Try(() => DimStyleRules.DescribeDimtmove(dim.Dimtmove)),
+                ["dimtih"] = Try<bool?>(() => dim.Dimtih),
+                ["dimtoh"] = Try<bool?>(() => dim.Dimtoh),
+                ["dimclrd"] = Try(() => DimStyleRules.DescribeDimColor((int)dim.Dimclrd.ColorIndex)),
+                ["dimclre"] = Try(() => DimStyleRules.DescribeDimColor((int)dim.Dimclre.ColorIndex)),
+                ["dimclrt"] = Try<int?>(() => (int)dim.Dimclrt.ColorIndex),
+                ["flecha"] = Try(() => BlockName(dim.Dimblk, tr) ?? ""),
+                ["flecha_1"] = Try(() => BlockName(dim.Dimblk1, tr) ?? ""),
+                ["flecha_2"] = Try(() => BlockName(dim.Dimblk2, tr) ?? ""),
+            };
+            ReadDimensionExplodedGeometry(d, dim);
+        }
+
+        private static void ReadDimensionExplodedGeometry(Dictionary<string, object?> d, Dimension dim)
+        {
+            double? rotacionTexto = null;
+            double? alturaTextoReal = null;
+            double? anchoTextoReal = null;
+            double[][]? cajaTexto = null;
+            bool? dibujaLineas = null;
+
+            using var objs = new DBObjectCollection();
+            try
+            {
+                dim.Explode(objs);
+                bool anyLineOrArrow = false;
+                foreach (DBObject obj in objs)
+                {
+                    if (obj is MText mt)
+                    {
+                        double rad = Math.Atan2(mt.Direction.Y, mt.Direction.X);
+                        rotacionTexto ??= AcadUtil.ToDegrees360(rad);
+                        double w = mt.ActualWidth;
+                        double h = mt.ActualHeight;
+                        alturaTextoReal ??= AcadUtil.NumberOrNull(h) as double?;
+                        anchoTextoReal ??= AcadUtil.NumberOrNull(w) as double?;
+                        if (cajaTexto == null)
+                        {
+                            cajaTexto = ComputeMTextCorners(mt, rad, w, h);
+                        }
+                    }
+                    else if (obj is DBText dt)
+                    {
+                        rotacionTexto ??= AcadUtil.ToDegrees360(dt.Rotation);
+                        alturaTextoReal ??= AcadUtil.NumberOrNull(dt.Height) as double?;
+                        if (cajaTexto == null)
+                        {
+                            try
+                            {
+                                Extents3d ext = dt.GeometricExtents;
+                                cajaTexto = CornersFromExtents(ext);
+                            }
+                            catch (Exception)
+                            {
+                                // Sin extensión disponible.
+                            }
+                        }
+                    }
+                    else if (obj is Entity)
+                    {
+                        anyLineOrArrow = true;
+                    }
+                }
+
+                dibujaLineas = anyLineOrArrow;
+            }
+            catch (Exception)
+            {
+                // Bloque de cota no explotable: los campos quedan null.
+            }
+            finally
+            {
+                foreach (DBObject obj in objs)
+                {
+                    try
+                    {
+                        obj.Dispose();
+                    }
+                    catch (Exception)
+                    {
+                        // Ignorar error de liberación.
+                    }
+                }
+            }
+
+            d["rotacion_texto"] = rotacionTexto;
+            d["altura_texto_real"] = alturaTextoReal;
+            d["ancho_texto_real"] = anchoTextoReal;
+            d["caja_texto"] = cajaTexto;
+            d["dibuja_lineas"] = dibujaLineas;
+        }
+
+        private static double[][]? ComputeMTextCorners(MText mt, double rad, double w, double h)
+        {
+            if (double.IsFinite(w) && double.IsFinite(h) && w > 0 && h > 0)
+            {
+                string? code = mt.Attachment switch
+                {
+                    AttachmentPoint.TopLeft => "TL",
+                    AttachmentPoint.TopCenter => "TC",
+                    AttachmentPoint.TopRight => "TR",
+                    AttachmentPoint.MiddleLeft => "ML",
+                    AttachmentPoint.MiddleCenter => "MC",
+                    AttachmentPoint.MiddleRight => "MR",
+                    AttachmentPoint.BottomLeft => "BL",
+                    AttachmentPoint.BottomCenter => "BC",
+                    AttachmentPoint.BottomRight => "BR",
+                    _ => null,
+                };
+                if (code != null)
+                {
+                    (double cx, double cy) = MTextBox.Center(mt.Location.X, mt.Location.Y, rad, code, w, h);
+                    double hw = 0.5 * w;
+                    double hh = 0.5 * h;
+                    double cos = Math.Cos(rad);
+                    double sin = Math.Sin(rad);
+                    var local = new[] { (-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh) };
+                    var corners = new double[4][];
+                    for (int i = 0; i < 4; i++)
+                    {
+                        (double lx, double ly) = local[i];
+                        corners[i] = new[] { cx + (lx * cos) - (ly * sin), cy + (lx * sin) + (ly * cos) };
+                    }
+
+                    return corners;
+                }
+            }
+
+            try
+            {
+                return CornersFromExtents(mt.GeometricExtents);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static double[][] CornersFromExtents(Extents3d ext) => new[]
+        {
+            new[] { ext.MinPoint.X, ext.MinPoint.Y },
+            new[] { ext.MaxPoint.X, ext.MinPoint.Y },
+            new[] { ext.MaxPoint.X, ext.MaxPoint.Y },
+            new[] { ext.MinPoint.X, ext.MaxPoint.Y },
+        };
+
+        private static void AddHatch(Dictionary<string, object?> d, Hatch h, Transaction tr, bool full)
+        {
+            d["patron"] = Try(() => h.PatternName);
+            d["area"] = Num(() => h.Area);
+            int nLoops = Try<int?>(() => h.NumberOfLoops) ?? 0;
+            d["n_bucles"] = Try<object?>(() => h.NumberOfLoops);
+            d["solido"] = Try<object?>(() => h.IsSolidFill);
+            if (!full)
+            {
+                return;
+            }
+
+            bool associative = Try<bool?>(() => h.Associative) ?? false;
+            d["asociativo"] = associative;
+            d["escala"] = Num(() => h.PatternScale);
+            d["angulo"] = Num(() => AcadUtil.ToDegrees(h.PatternAngle));
+
+            var bucles = new List<Dictionary<string, object?>>(nLoops);
+            bool brokenAssoc = false;
+            for (int i = 0; i < nLoops; i++)
+            {
+                try
+                {
+                    HatchLoop loop = h.GetLoopAt(i);
+                    bool isExternal = (loop.LoopType & HatchLoopTypes.External) != 0;
+                    var verts = new List<double[]>();
+                    bool truncated = false;
+                    const int MaxLoopVerts = 500;
+                    if (loop.IsPolyline && loop.Polyline != null)
+                    {
+                        foreach (BulgeVertex bv in loop.Polyline)
+                        {
+                            if (verts.Count >= MaxLoopVerts)
+                            {
+                                truncated = true;
+                                break;
+                            }
+
+                            verts.Add(new[] { bv.Vertex.X, bv.Vertex.Y });
+                        }
+                    }
+                    else if (loop.Curves != null)
+                    {
+                        foreach (Curve2d cv in loop.Curves)
+                        {
+                            if (verts.Count >= MaxLoopVerts)
+                            {
+                                truncated = true;
+                                break;
+                            }
+
+                            verts.Add(new[] { cv.StartPoint.X, cv.StartPoint.Y });
+                        }
+                    }
+
+                    var handlesOrigen = new List<string>();
+                    bool loopBroken = false;
+                    if (associative)
+                    {
+                        try
+                        {
+                            ObjectIdCollection assocIds = h.GetAssociatedObjectIdsAt(i);
+                            if (assocIds == null || assocIds.Count == 0)
+                            {
+                                loopBroken = true;
+                            }
+                            else
+                            {
+                                foreach (ObjectId aid in assocIds)
+                                {
+                                    if (aid.IsNull || aid.IsErased || tr.GetObject(aid, OpenMode.ForRead, false) == null)
+                                    {
+                                        loopBroken = true;
+                                    }
+                                    else
+                                    {
+                                        handlesOrigen.Add(AcadUtil.HandleToString(aid.Handle));
+                                    }
+                                }
+                            }
+                        }
+                        catch (Exception)
+                        {
+                            loopBroken = true;
+                        }
+                    }
+
+                    if (loopBroken)
+                    {
+                        brokenAssoc = true;
+                    }
+
+                    var loopDict = new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["indice"] = i,
+                        ["tipo"] = isExternal ? "exterior" : "hueco",
+                        ["es_polilinea"] = loop.IsPolyline,
+                        ["vertices"] = verts,
+                        ["handles_origen"] = handlesOrigen,
+                        ["asociatividad_rota"] = loopBroken,
+                    };
+                    if (truncated)
+                    {
+                        loopDict["vertices_truncados"] = true;
+                    }
+
+                    bucles.Add(loopDict);
+                }
+                catch (Exception)
+                {
+                    bucles.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["indice"] = i,
+                        ["error"] = "bucle ilegible",
+                    });
+                }
+            }
+
+            d["bucles"] = bucles;
+            d["asociatividad_rota"] = brokenAssoc;
         }
 
         private static void AddAttributeExtras(Dictionary<string, object?> d, AttributeReference attr, Transaction tr)

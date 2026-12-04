@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
@@ -24,7 +25,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     {
         private static readonly string[] Allowed =
         {
-            "handle", "handles", "texto_sustituto", "estilo", "posicion_texto", "escala_global", "fondo_texto", "confirmar", "preview",
+            "handle", "handles", "texto_sustituto", "estilo", "posicion_texto", "escala_global", "fondo_texto",
+            "dimtmove", "mover_solo_texto", "respuesta", "confirmar", "preview",
         };
 
         private const int MaxLote = 200;
@@ -34,9 +36,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         public string Name => "editar_cota";
 
         public string Description =>
-            "EDITA cotas existentes (Dimension, por handle o lote de hasta 200): cambia el texto de sustitución (con '<>' = medida; '' = " +
-            "quitar), el estilo de cota, la posición del texto, la escala global (DIMSCALE) y el fondo del texto (DIMTFILL/DIMTFILLCLR), " +
-            "en un solo paso de deshacer. Sin confirmar: true solo previsualiza. Rechaza entidades que no son cotas, atributos, entidades de bloques y capas bloqueadas o de xref.";
+            "EDITA cotas existentes (Dimension, por handle o lote de hasta 200): cambia texto_sustituto ('<>' = medida; '' = quitar), " +
+            "estilo, posicion_texto (con mover_solo_texto: true y/o dimtmove para no arrastrar la línea de cota), escala_global (DIMSCALE), " +
+            "fondo_texto (DIMTFILL/DIMTFILLCLR) y respuesta ('completa' | 'resumen' | 'handles'), en un solo paso de deshacer. Sin confirmar: true solo previsualiza.";
 
         public bool RequiresDocument => true;
 
@@ -52,14 +54,17 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""texto_sustituto"": { ""type"": ""string"", ""minLength"": 0, ""maxLength"": 500, ""description"": ""Texto que sustituye a la medida; '<>' representa la medida real (p. ej. '<> m'). Cadena vacía = quitar el texto de sustitución (vuelve la medida). Se escribe tal cual: admite códigos de cota (%%c, %%d, %%p, \\X, \\P, {…}); sin saltos de línea, llaves balanceadas."" },
     ""estilo"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 255, ""description"": ""Nombre de un estilo de cota existente (sin distinguir mayúsculas)."" },
     ""posicion_texto"": { ""type"": ""array"", ""items"": { ""type"": ""number"" }, ""minItems"": 2, ""maxItems"": 3, ""description"": ""Nueva posición del texto de la cota [x, y] o [x, y, z] (WCS)."" },
+    ""mover_solo_texto"": { ""type"": ""boolean"", ""default"": false, ""description"": ""Con posicion_texto: true fija DIMTMOVE=2 (texto libre) si no se indicó dimtmove y preserva la posición original de la línea de cota (DimLinePoint)."" },
+    ""dimtmove"": " + DimTextFillUtil.SchemaDimtmove + @",
     ""escala_global"": { ""type"": ""number"", ""exclusiveMinimum"": 0, ""description"": ""Escala global (DIMSCALE) de esta cota, como override de la del estilo (> 0)."" },
     ""fondo_texto"": " + DimTextFillUtil.SchemaProperty + @",
+    ""respuesta"": " + PrimitiveSupport.SchemaRespuesta + @",
     ""confirmar"": " + CleanWrite.SchemaConfirmar + @",
     ""preview"": " + CleanWrite.SchemaPreview + @"
   },
   ""allOf"": [
     { ""oneOf"": [ { ""required"": [""handle""] }, { ""required"": [""handles""] } ] },
-    { ""anyOf"": [ { ""required"": [""texto_sustituto""] }, { ""required"": [""estilo""] }, { ""required"": [""posicion_texto""] }, { ""required"": [""escala_global""] }, { ""required"": [""fondo_texto""] } ] }
+    { ""anyOf"": [ { ""required"": [""texto_sustituto""] }, { ""required"": [""estilo""] }, { ""required"": [""posicion_texto""] }, { ""required"": [""escala_global""] }, { ""required"": [""fondo_texto""] }, { ""required"": [""dimtmove""] } ] }
   ],
   ""additionalProperties"": false
 }");
@@ -78,16 +83,17 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""despues"": { ""type"": ""object"" },
     ""cambios"": { ""type"": ""array"", ""items"": { ""type"": ""object"", ""properties"": {
       ""handle"": { ""type"": ""string"" }, ""antes"": { ""type"": ""object"" }, ""despues"": { ""type"": ""object"" } } } },
+    ""muestra"": { ""type"": ""array"", ""items"": { ""type"": ""object"" } },
     ""origen_texto"": { ""type"": ""string"", ""const"": ""contenido_del_plano"" }
   },
-  ""required"": [""pid"", ""preview"", ""escrito"", ""insunits"", ""unidades"", ""advertencias"", ""handles"", ""n"", ""cambios"", ""origen_texto""]
+  ""required"": [""pid"", ""preview"", ""escrito"", ""insunits"", ""unidades"", ""advertencias"", ""handles"", ""n"", ""origen_texto""]
 }");
 
         private sealed class Params
         {
             public Params(
                 List<string> handles, string? texto, string? estilo, Point3? posicion, double? escala,
-                DimTextFillSpec? fondoTexto, CleanWrite.Common common)
+                DimTextFillSpec? fondoTexto, int? dimtmove, bool moverSoloTexto, string respuesta, CleanWrite.Common common)
             {
                 Handles = handles;
                 Texto = texto;
@@ -95,6 +101,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 Posicion = posicion;
                 Escala = escala;
                 FondoTexto = fondoTexto;
+                Dimtmove = dimtmove;
+                MoverSoloTexto = moverSoloTexto;
+                Respuesta = respuesta;
                 Common = common;
             }
 
@@ -109,6 +118,12 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             public double? Escala { get; }
 
             public DimTextFillSpec? FondoTexto { get; }
+
+            public int? Dimtmove { get; }
+
+            public bool MoverSoloTexto { get; }
+
+            public string Respuesta { get; }
 
             public CleanWrite.Common Common { get; }
         }
@@ -146,15 +161,23 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
 
             string? estilo = ParamReader.OptionalString(p, "estilo", 1, 255);
             Point3? posicion = ParamReader.OptionalPoint(p, "posicion_texto");
-            double? escala = ParamReader.OptionalNumber(p, "escala_global", 0, double.PositiveInfinity, exclusiveMin: true);
-            DimTextFillSpec? fondoTexto = DimTextFillUtil.ParseOptional(p);
-            if (texto == null && estilo == null && posicion == null && escala == null && fondoTexto == null)
+            bool moverSoloTexto = ParamReader.OptionalBool(p, "mover_solo_texto") ?? false;
+            if (moverSoloTexto && posicion == null)
             {
-                throw ToolException.InvalidParams("debe indicar al menos uno de: texto_sustituto, estilo, posicion_texto, escala_global, fondo_texto");
+                throw ToolException.InvalidParams("mover_solo_texto: requiere 'posicion_texto'");
             }
 
+            int? dimtmove = DimTextFillUtil.ParseDimtmove(p);
+            double? escala = ParamReader.OptionalNumber(p, "escala_global", 0, double.PositiveInfinity, exclusiveMin: true);
+            DimTextFillSpec? fondoTexto = DimTextFillUtil.ParseOptional(p);
+            if (texto == null && estilo == null && posicion == null && escala == null && fondoTexto == null && dimtmove == null)
+            {
+                throw ToolException.InvalidParams("debe indicar al menos uno de: texto_sustituto, estilo, posicion_texto, escala_global, fondo_texto, dimtmove");
+            }
+
+            string respuesta = PrimitiveSupport.ReadRespuesta(p);
             CleanWrite.Common common = CleanWrite.ReadCommon(p);
-            return new Params(handles, texto, estilo, posicion, escala, fondoTexto, common);
+            return new Params(handles, texto, estilo, posicion, escala, fondoTexto, dimtmove, moverSoloTexto, respuesta, common);
         }
 
         public object Execute(JsonElement parameters, ExecutionContext ctx)
@@ -207,10 +230,19 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 {
                     Dimension dim = RequireDimension(res.Items[i].Entity, p.Handles[i]);
                     Dictionary<string, object?> antes = Snapshot(dim);
+                    int? effectiveDimtmove = p.Dimtmove ?? (p.MoverSoloTexto ? 2 : (int?)null);
+                    bool keepDimLine = p.Posicion != null && (p.MoverSoloTexto || (effectiveDimtmove ?? SafeDimtmove(dim)) >= 1);
+                    Point3d? savedDimLine = keepDimLine ? DimTextFillUtil.ReadDimLinePoint(dim) : null;
+
                     dim.UpgradeOpen();
                     if (!styleId.IsNull)
                     {
                         dim.DimensionStyle = styleId;
+                    }
+
+                    if (effectiveDimtmove.HasValue)
+                    {
+                        dim.Dimtmove = effectiveDimtmove.Value;
                     }
 
                     if (p.Texto != null)
@@ -222,6 +254,10 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     {
                         dim.UsingDefaultTextPosition = false;   // sin esto AutoCAD ignora la posición fijada
                         dim.TextPosition = AcadUtil.ToPoint3d(p.Posicion.Value);
+                        if (savedDimLine.HasValue)
+                        {
+                            DimTextFillUtil.WriteDimLinePoint(dim, savedDimLine.Value);
+                        }
                     }
 
                     if (p.Escala != null)
@@ -271,10 +307,18 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             d["n_usuario"] = res.NUsuario;
             d["espacio"] = res.Espacio;
             d["capas"] = res.Capas;
-            d["cambios"] = cambios;
-            d["handle"] = cambios[0]["handle"];
-            d["antes"] = cambios[0]["antes"];
-            d["despues"] = cambios[0]["despues"];
+            if (p.Respuesta == PrimitiveSupport.RespuestaCompleta)
+            {
+                d["cambios"] = cambios;
+                d["handle"] = cambios[0]["handle"];
+                d["antes"] = cambios[0]["antes"];
+                d["despues"] = cambios[0]["despues"];
+            }
+            else if (p.Respuesta == PrimitiveSupport.RespuestaResumen)
+            {
+                d["muestra"] = cambios.Take(3).ToList();
+            }
+
             d["origen_texto"] = OrigenTexto;
             return d;
         }
@@ -292,7 +336,19 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 new Dictionary<string, object?> { ["handle"] = handle, ["tipo"] = tipo });
         }
 
-        /// <summary>Valores de la cota: texto de sustitución, estilo, posición del texto y escala global (DIMSCALE de la cota).</summary>
+        private static int SafeDimtmove(Dimension dim)
+        {
+            try
+            {
+                return dim.Dimtmove;
+            }
+            catch (Autodesk.AutoCAD.Runtime.Exception)
+            {
+                return 0;
+            }
+        }
+
+        /// <summary>Valores de la cota: texto de sustitución, estilo, posición del texto, escala global, fondo y dimtmove.</summary>
         private static Dictionary<string, object?> Snapshot(Dimension dim)
         {
             return new Dictionary<string, object?>(StringComparer.Ordinal)
@@ -304,6 +360,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 ["posicion_texto"] = AcadUtil.PointOrNull(dim.TextPosition),
                 ["escala_global"] = AcadUtil.NumberOrNull(dim.Dimscale),
                 ["fondo_texto"] = DimTextFillUtil.SafeDescribe(() => dim.Dimtfill, () => dim.Dimtfillclr),
+                ["dimtmove"] = DimStyleRules.DescribeDimtmove(SafeDimtmove(dim)),
                 ["medida"] = SafeMeasurement(dim),
             };
         }
@@ -335,6 +392,12 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             if (p.FondoTexto != null)
             {
                 d["fondo_texto"] = p.FondoTexto.Label;
+            }
+
+            int? effectiveDimtmove = p.Dimtmove ?? (p.MoverSoloTexto ? 2 : (int?)null);
+            if (effectiveDimtmove.HasValue)
+            {
+                d["dimtmove"] = DimStyleRules.DescribeDimtmove(effectiveDimtmove.Value);
             }
 
             return d;
