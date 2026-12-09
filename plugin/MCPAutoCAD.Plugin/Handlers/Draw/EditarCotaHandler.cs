@@ -29,6 +29,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             "dimtmove", "mover_solo_texto", "respuesta", "confirmar", "preview",
         };
 
+        public const int MaxDetail = PrimitiveSupport.BatchMaxDetail;
+        public const int AutoSummaryThreshold = PrimitiveSupport.BatchAutoSummaryThreshold;
         private const int MaxLote = 200;
         private const int MaxTexto = 500;
         private const string OrigenTexto = "contenido_del_plano";
@@ -38,7 +40,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         public string Description =>
             "EDITA cotas existentes (Dimension, por handle o lote de hasta 200): cambia texto_sustituto ('<>' = medida; '' = quitar), " +
             "estilo, posicion_texto (con mover_solo_texto: true y/o dimtmove para no arrastrar la línea de cota), escala_global (DIMSCALE), " +
-            "fondo_texto (DIMTFILL/DIMTFILLCLR) y respuesta ('completa' | 'resumen' | 'handles'), en un solo paso de deshacer. Sin confirmar: true solo previsualiza.";
+            "fondo_texto (DIMTFILL/DIMTFILLCLR) y respuesta ('completa' hasta 20 cambios | 'resumen' | 'handles'; automática 'resumen' si el lote > 10 sin 'respuesta'), " +
+            "en un solo paso de deshacer. Sin confirmar: true solo previsualiza.";
 
         public bool RequiresDocument => true;
 
@@ -58,7 +61,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""dimtmove"": " + DimTextFillUtil.SchemaDimtmove + @",
     ""escala_global"": { ""type"": ""number"", ""exclusiveMinimum"": 0, ""description"": ""Escala global (DIMSCALE) de esta cota, como override de la del estilo (> 0)."" },
     ""fondo_texto"": " + DimTextFillUtil.SchemaProperty + @",
-    ""respuesta"": " + PrimitiveSupport.SchemaRespuesta + @",
+    ""respuesta"": " + PrimitiveSupport.SchemaRespuestaEdicion + @",
     ""confirmar"": " + CleanWrite.SchemaConfirmar + @",
     ""preview"": " + CleanWrite.SchemaPreview + @"
   },
@@ -84,6 +87,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""cambios"": { ""type"": ""array"", ""items"": { ""type"": ""object"", ""properties"": {
       ""handle"": { ""type"": ""string"" }, ""antes"": { ""type"": ""object"" }, ""despues"": { ""type"": ""object"" } } } },
     ""muestra"": { ""type"": ""array"", ""items"": { ""type"": ""object"" } },
+    ""detalle_truncado"": { ""type"": ""boolean"" },
     ""origen_texto"": { ""type"": ""string"", ""const"": ""contenido_del_plano"" }
   },
   ""required"": [""pid"", ""preview"", ""escrito"", ""insunits"", ""unidades"", ""advertencias"", ""handles"", ""n"", ""origen_texto""]
@@ -93,7 +97,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         {
             public Params(
                 List<string> handles, string? texto, string? estilo, Point3? posicion, double? escala,
-                DimTextFillSpec? fondoTexto, int? dimtmove, bool moverSoloTexto, string respuesta, CleanWrite.Common common)
+                DimTextFillSpec? fondoTexto, int? dimtmove, bool moverSoloTexto, string respuesta, bool respuestaExplicita, CleanWrite.Common common)
             {
                 Handles = handles;
                 Texto = texto;
@@ -104,6 +108,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 Dimtmove = dimtmove;
                 MoverSoloTexto = moverSoloTexto;
                 Respuesta = respuesta;
+                RespuestaExplicita = respuestaExplicita;
                 Common = common;
             }
 
@@ -124,6 +129,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             public bool MoverSoloTexto { get; }
 
             public string Respuesta { get; }
+
+            public bool RespuestaExplicita { get; }
 
             public CleanWrite.Common Common { get; }
         }
@@ -175,9 +182,10 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 throw ToolException.InvalidParams("debe indicar al menos uno de: texto_sustituto, estilo, posicion_texto, escala_global, fondo_texto, dimtmove");
             }
 
+            bool respuestaExplicita = ParamReader.Has(p, "respuesta");
             string respuesta = PrimitiveSupport.ReadRespuesta(p);
             CleanWrite.Common common = CleanWrite.ReadCommon(p);
-            return new Params(handles, texto, estilo, posicion, escala, fondoTexto, dimtmove, moverSoloTexto, respuesta, common);
+            return new Params(handles, texto, estilo, posicion, escala, fondoTexto, dimtmove, moverSoloTexto, respuesta, respuestaExplicita, common);
         }
 
         public object Execute(JsonElement parameters, ExecutionContext ctx)
@@ -307,16 +315,27 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             d["n_usuario"] = res.NUsuario;
             d["espacio"] = res.Espacio;
             d["capas"] = res.Capas;
-            if (p.Respuesta == PrimitiveSupport.RespuestaCompleta)
+            string effectiveMode = PrimitiveSupport.ResolveBatchRespuesta(
+                cambios.Count, p.Respuesta, p.RespuestaExplicita, warnings, "cotas");
+            if (effectiveMode == PrimitiveSupport.RespuestaCompleta)
             {
-                d["cambios"] = cambios;
-                d["handle"] = cambios[0]["handle"];
-                d["antes"] = cambios[0]["antes"];
-                d["despues"] = cambios[0]["despues"];
+                if (cambios.Count == 1)
+                {
+                    d["handle"] = cambios[0]["handle"];
+                    d["antes"] = cambios[0]["antes"];
+                    d["despues"] = cambios[0]["despues"];
+                    d["detalle_truncado"] = false;
+                }
+                else
+                {
+                    d["cambios"] = cambios.Take(MaxDetail).ToList();
+                    d["detalle_truncado"] = cambios.Count > MaxDetail;
+                }
             }
-            else if (p.Respuesta == PrimitiveSupport.RespuestaResumen)
+            else if (effectiveMode == PrimitiveSupport.RespuestaResumen)
             {
-                d["muestra"] = cambios.Take(3).ToList();
+                d["muestra"] = cambios.Take(PrimitiveSupport.BatchSummarySample).ToList();
+                d["detalle_truncado"] = cambios.Count > PrimitiveSupport.BatchSummarySample;
             }
 
             d["origen_texto"] = OrigenTexto;

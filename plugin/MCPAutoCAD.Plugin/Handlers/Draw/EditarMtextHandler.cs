@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
@@ -77,7 +78,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""aceptar_perdida_campos"": { ""type"": ""boolean"", ""default"": false, ""description"": ""Campos (FIELD) de la entidad: cambiar su contenido los convierte en texto fijo y se pierde el campo. Sin este true, la llamada se rechaza en esa entidad."" },
     ""ancho_columna"": { ""type"": ""number"", ""minimum"": 0, ""description"": ""Ancho de referencia del MTEXT en unidades de dibujo; 0 = sin ajuste de línea. Solo MTEXT."" },
     ""mantener_centro"": { ""type"": ""boolean"", ""default"": false, ""description"": ""Solo MTEXT, sin posicion: tras los cambios (ancho, justificación, contenido, altura, estilo) mueve el punto de inserción para que el centro del texto quede donde estaba (a lo largo del texto, el de lo visible en texto a 0°; perpendicular, el de la caja) (p. ej. al pasar de 2 a 4 líneas el texto no se sale de su recinto)."" },
-    ""respuesta"": " + PrimitiveSupport.SchemaRespuesta + @",
+    ""respuesta"": " + PrimitiveSupport.SchemaRespuestaEdicion + @",
     ""forzar"": " + DrawWrite.SchemaForzar + @",
     ""confirmar"": " + ModifySupport.SchemaConfirmar + @",
     ""aceptar_sin_unidades"": " + DrawWrite.SchemaAceptarSinUnidades + @"
@@ -96,6 +97,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""despues"": { ""type"": ""object"" },
     ""resultados"": { ""type"": ""array"", ""items"": { ""type"": ""object"", ""properties"": {
       ""handle"": { ""type"": ""string"" }, ""tipo"": { ""type"": ""string"" }, ""antes"": { ""type"": ""object"" }, ""despues"": { ""type"": ""object"" } } } },
+    ""muestra"": { ""type"": ""array"", ""items"": { ""type"": ""object"" } },
+    ""detalle_truncado"": { ""type"": ""boolean"" },
     ""origen_texto"": { ""type"": ""string"", ""const"": ""contenido_del_plano"" }");
 
         private sealed class Params
@@ -103,7 +106,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             public Params(
                 List<string> handles, string? contenido, string? contenidoFormato, Point3? posicion, double? altura, double? rotacion,
                 string? capa, string? estilo, string? justificacion, double? anchoColumna, bool mantenerCentro, string respuesta,
-                bool forzar, bool confirmar, bool aceptar, bool perdidaCampos)
+                bool respuestaExplicita, bool forzar, bool confirmar, bool aceptar, bool perdidaCampos)
             {
                 MantenerCentro = mantenerCentro;
                 PerdidaCampos = perdidaCampos;
@@ -118,6 +121,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 Justificacion = justificacion;
                 AnchoColumna = anchoColumna;
                 Respuesta = respuesta;
+                RespuestaExplicita = respuestaExplicita;
                 Forzar = forzar;
                 Confirmar = confirmar;
                 AceptarSinUnidades = aceptar;
@@ -135,6 +139,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             public double? AnchoColumna { get; }
             public bool MantenerCentro { get; }
             public string Respuesta { get; }
+            public bool RespuestaExplicita { get; }
             public bool Forzar { get; }
             public bool Confirmar { get; }
             public bool AceptarSinUnidades { get; }
@@ -210,6 +215,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     "debe indicar al menos uno de: contenido, contenido_formato, posicion, altura, rotacion, capa, estilo, justificacion, ancho_columna");
             }
 
+            bool respuestaExplicita = ParamReader.Has(p, "respuesta");
             string respuesta = PrimitiveSupport.ReadRespuesta(p);
             bool forzar = ParamReader.OptionalBool(p, "forzar") ?? false;
             bool confirmar = ParamReader.OptionalBool(p, "confirmar") ?? false;
@@ -221,7 +227,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 throw ToolException.InvalidParams("mantener_centro y posicion son incompatibles: posicion fija el punto de inserción");
             }
 
-            return new Params(handles, contenido, formato, posicion, altura, rotacion, capa, estilo, justificacion, ancho, mantener, respuesta, forzar, confirmar, aceptar, perdida);
+            return new Params(handles, contenido, formato, posicion, altura, rotacion, capa, estilo, justificacion, ancho, mantener, respuesta, respuestaExplicita, forzar, confirmar, aceptar, perdida);
         }
 
         public object Execute(JsonElement parameters, ExecutionContext ctx)
@@ -344,17 +350,26 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     ["advertencias"] = warnings,
                     ["origen_texto"] = "contenido_del_plano",
                 };
-                if (p.Respuesta == PrimitiveSupport.RespuestaCompleta)
+                string effectiveMode = PrimitiveSupport.ResolveBatchRespuesta(
+                    resultados.Count, p.Respuesta, p.RespuestaExplicita, warnings, "textos");
+                if (effectiveMode == PrimitiveSupport.RespuestaCompleta)
                 {
                     if (resultados.Count == 1)
                     {
                         resp["antes"] = primera["antes"];
                         resp["despues"] = primera["despues"];
+                        resp["detalle_truncado"] = false;
                     }
                     else
                     {
-                        resp["resultados"] = resultados;
+                        resp["resultados"] = resultados.Take(PrimitiveSupport.BatchMaxDetail).ToList();
+                        resp["detalle_truncado"] = resultados.Count > PrimitiveSupport.BatchMaxDetail;
                     }
+                }
+                else if (effectiveMode == PrimitiveSupport.RespuestaResumen)
+                {
+                    resp["muestra"] = resultados.Take(PrimitiveSupport.BatchSummarySample).ToList();
+                    resp["detalle_truncado"] = resultados.Count > PrimitiveSupport.BatchSummarySample;
                 }
 
                 return resp;

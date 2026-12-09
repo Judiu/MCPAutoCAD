@@ -439,6 +439,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         public const string RespuestaCompleta = "completa";
         public const string RespuestaResumen = "resumen";
         public const string RespuestaHandles = "handles";
+        public const int BatchMaxDetail = 20;
+        public const int BatchAutoSummaryThreshold = 10;
+        public const int BatchSummarySample = 3;
 
         public static readonly string[] RespuestaParam = { "respuesta" };
 
@@ -447,8 +450,33 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         public const string SchemaRespuesta =
             @"{ ""type"": ""string"", ""enum"": [""completa"", ""resumen"", ""handles""], ""default"": ""completa"", ""description"": ""Detalle de la respuesta: completa (cada entidad con todos sus datos), resumen (handle y bbox con 4 decimales) o handles (solo la lista handles). En lotes grandes use resumen o handles para no gastar contexto."" }";
 
+        public const string SchemaRespuestaEdicion =
+            @"{ ""type"": ""string"", ""enum"": [""completa"", ""resumen"", ""handles""], ""description"": ""Detalle de la respuesta: completa (hasta 20 cambios detallados), resumen (muestra de 3) o handles. Sin especificar, lotes > 10 usan 'resumen' automáticamente para ahorrar contexto."" }";
+
         public static string ReadRespuesta(System.Text.Json.JsonElement p) =>
             ParamReader.OptionalEnum(p, "respuesta", RespuestaModos) ?? RespuestaCompleta;
+
+        /// <summary>
+        /// Resuelve el modo efectivo en herramientas de edición en lote (Fallo 71): si se omite 'respuesta' y el lote
+        /// supera <see cref="BatchAutoSummaryThreshold"/>, cambia a 'resumen' y añade una advertencia explicativa.
+        /// </summary>
+        public static string ResolveBatchRespuesta(
+            int count, string requestedMode, bool explicitMode, List<string> warnings, string noun)
+        {
+            if (!explicitMode && count > BatchAutoSummaryThreshold)
+            {
+                warnings.Add(
+                    "Lote de " + count.ToString(System.Globalization.CultureInfo.InvariantCulture) + " " + noun
+                    + ": se devolvió respuesta 'resumen' (muestra de "
+                    + BatchSummarySample.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    + ") para no saturar el contexto; pase respuesta='completa' (máx. "
+                    + BatchMaxDetail.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    + ") o 'handles'.");
+                return RespuestaResumen;
+            }
+
+            return requestedMode;
+        }
 
         /// <summary>
         /// Pone 'entidad' (forma simple) o 'entidades' (lote) en la respuesta según el modo: completa = tal cual; resumen =
