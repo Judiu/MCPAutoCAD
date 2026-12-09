@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Text.Json;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
@@ -192,9 +193,19 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         private static object Write(Document doc, Params p, int pid, int ins, List<string> warnings)
         {
             Database db = doc.Database;
-            using (Transaction tr = db.TransactionManager.StartTransaction())
+            string capa;
+            string espacio;
+            int nUsuario;
+            Dictionary<string, object?> antes;
+            Dictionary<string, object?> despues;
+            ObjectId ownerId;
+            ObjectId polyId;
+
+            // Transacción 1: confirmar la nueva geometría de la polilínea antes de reevaluar los HATCH asociativos,
+            // para que al abrir y reconstruir los bucles del HATCH lean los vértices ya confirmados (Fallo 73).
+            using (Transaction tr1 = db.TransactionManager.StartTransaction())
             {
-                HandleGuard.Resolved res = HandleGuard.Resolve(db, tr, new List<string> { p.Handle }, true, new List<string>());
+                HandleGuard.Resolved res = HandleGuard.Resolve(db, tr1, new List<string> { p.Handle }, true, new List<string>());
                 Polyline pl = RequireLwPolyline(res.Items[0].Entity, p.Handle);
                 bool effectiveClosed = p.Cerrada ?? pl.Closed;
                 IReadOnlyList<string> errors = PolylineValidator.ValidateDetailed(p.Vertices, effectiveClosed, p.Bulges);
@@ -203,7 +214,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     throw ToolException.InvalidParams(errors[0]);
                 }
 
-                Dictionary<string, object?> antes = Snapshot(pl);
+                antes = Snapshot(pl);
                 pl.UpgradeOpen();
                 int oldCount = pl.NumberOfVertices;
                 int newCount = p.Vertices.Count;
@@ -232,22 +243,34 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     pl.ConstantWidth = p.Ancho.Value;
                 }
 
-                List<string> updatedHatches = EvaluateAssociatedHatches(tr, pl.OwnerId, pl.ObjectId, warnings);
+                despues = Snapshot(pl);
+                capa = pl.Layer;
+                espacio = res.Espacio;
+                nUsuario = res.NUsuario;
+                ownerId = pl.OwnerId;
+                polyId = pl.ObjectId;
+                tr1.Commit();
+            }
+
+            // Transacción 2 (dentro del mismo UndoGroup = un solo CTRL+Z): reconstruir/reevaluar bucles de los HATCH asociados.
+            List<string> updatedHatches;
+            using (Transaction tr2 = db.TransactionManager.StartTransaction())
+            {
+                updatedHatches = EvaluateAssociatedHatches(tr2, ownerId, polyId, warnings);
                 if (updatedHatches.Count > 0)
                 {
                     db.TransactionManager.QueueForGraphicsFlush();
                 }
 
-                Dictionary<string, object?> despues = Snapshot(pl);
-                string capa = pl.Layer;
-                tr.Commit();
-                if (updatedHatches.Count > 0)
-                {
-                    HatchHandler.TryUpdateScreen(doc);
-                }
-
-                return BuildResponse(pid, CleanWrite.Mode.Write, ins, warnings, p.Handle, capa, res.Espacio, res.NUsuario, antes, despues, updatedHatches);
+                tr2.Commit();
             }
+
+            if (updatedHatches.Count > 0)
+            {
+                HatchHandler.TryUpdateScreen(doc);
+            }
+
+            return BuildResponse(pid, CleanWrite.Mode.Write, ins, warnings, p.Handle, capa, espacio, nUsuario, antes, despues, updatedHatches);
         }
 
         private static Polyline RequireLwPolyline(Entity e, string handle)
@@ -340,7 +363,59 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
 
                 try
                 {
+                    List<LoopAssocSnapshot> loops = ReadHatchLoopSnapshots(tr, h, targetPolyId);
+                    HatchStyle origStyle = h.HatchStyle;
                     h.UpgradeOpen();
+
+                    if (loops.Count > 0 && loops.All(l => l.AllLive))
+                    {
+                        if (h.Associative)
+                        {
+                            h.Associative = false;
+                        }
+
+                        if (h.GetAssociatedObjectIds().Count > 0)
+                        {
+                            h.RemoveAssociatedObjectIds();
+                        }
+
+                        for (int i = h.NumberOfLoops - 1; i >= 0; i--)
+                        {
+                            h.RemoveLoopAt(i);
+                        }
+
+                        h.HatchStyle = origStyle;
+                        h.Associative = true;
+
+                        foreach (LoopAssocSnapshot l in loops.Where(x => x.IsExternal))
+                        {
+                            h.AppendLoop(HatchLoopTypes.External, ToObjectIdCollection(l.LiveIds));
+                        }
+
+                        foreach (LoopAssocSnapshot l in loops.Where(x => !x.IsExternal))
+                        {
+                            h.AppendLoop(HatchLoopTypes.Default, ToObjectIdCollection(l.LiveIds));
+                        }
+                    }
+                    else
+                    {
+                        List<LoopAssocSnapshot> targetLoops = loops.Where(l => l.ContainsTarget && l.LiveIds.Count > 0).ToList();
+                        for (int i = targetLoops.Count - 1; i >= 0; i--)
+                        {
+                            h.RemoveLoopAt(targetLoops[i].Index);
+                        }
+
+                        foreach (LoopAssocSnapshot l in targetLoops.Where(x => x.IsExternal))
+                        {
+                            h.AppendLoop(HatchLoopTypes.External, ToObjectIdCollection(l.LiveIds));
+                        }
+
+                        foreach (LoopAssocSnapshot l in targetLoops.Where(x => !x.IsExternal))
+                        {
+                            h.AppendLoop(HatchLoopTypes.Default, ToObjectIdCollection(l.LiveIds));
+                        }
+                    }
+
                     h.EvaluateHatch(true);
                     h.RecordGraphicsModified(true);
                     updated.Add(hatchHandle);
@@ -352,6 +427,72 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             }
 
             return updated;
+        }
+
+        private sealed record LoopAssocSnapshot(
+            int Index,
+            bool IsExternal,
+            List<ObjectId> LiveIds,
+            bool AllLive,
+            bool ContainsTarget);
+
+        private static List<LoopAssocSnapshot> ReadHatchLoopSnapshots(Transaction tr, Hatch h, ObjectId targetPolyId)
+        {
+            int n = h.NumberOfLoops;
+            var list = new List<LoopAssocSnapshot>(n);
+            for (int i = 0; i < n; i++)
+            {
+                HatchLoop loop = h.GetLoopAt(i);
+                bool isExt = (loop.LoopType & HatchLoopTypes.External) != 0;
+                var liveIds = new List<ObjectId>();
+                bool allLive = true;
+                bool containsTarget = false;
+                try
+                {
+                    ObjectIdCollection assocIds = h.GetAssociatedObjectIdsAt(i);
+                    if (assocIds == null || assocIds.Count == 0)
+                    {
+                        allLive = false;
+                    }
+                    else
+                    {
+                        foreach (ObjectId aid in assocIds)
+                        {
+                            if (aid.IsNull || aid.IsErased || tr.GetObject(aid, OpenMode.ForRead, false) == null)
+                            {
+                                allLive = false;
+                            }
+                            else
+                            {
+                                liveIds.Add(aid);
+                                if (aid == targetPolyId)
+                                {
+                                    containsTarget = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                    allLive = false;
+                }
+
+                list.Add(new LoopAssocSnapshot(i, isExt, liveIds, allLive, containsTarget));
+            }
+
+            return list;
+        }
+
+        private static ObjectIdCollection ToObjectIdCollection(IReadOnlyList<ObjectId> ids)
+        {
+            var col = new ObjectIdCollection();
+            foreach (ObjectId id in ids)
+            {
+                col.Add(id);
+            }
+
+            return col;
         }
 
         private static Dictionary<string, object?> BuildResponse(

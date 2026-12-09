@@ -2,7 +2,7 @@
 
 Puente MCP para que un asistente compatible (Claude Code, Claude Desktop u otro cliente MCP) lea, audite, dibuje y edite dibujos en **AutoCAD** desde su API .NET en el hilo principal. Está configurado por defecto para los estándares de capas, unidades y rótulo de LPS Ingeniería Estructural (`standards/lps.json`), pero el puente es genérico y utilizable en cualquier dibujo DWG/DXF.
 
-- **Versiones actuales:** plugin **`0.10.10`** (`103` herramientas, protocolo `0.8`) · servidor **`0.8.8`** (`5` herramientas propias) · paquete **`0.9.20`**.
+- **Versiones actuales:** plugin **`0.10.11`** (`103` herramientas, protocolo `0.8`) · servidor **`0.8.8`** (`5` herramientas propias) · paquete **`0.9.21`**.
 - **Compatibilidad:** **AutoCAD 2026** (`R25.1`) y **AutoCAD 2027** (`R26.0`) x64 en Windows (.NET 10). No es compatible con AutoCAD LT ni con versiones anteriores o iguales a AutoCAD 2025 (`R25.0`, .NET 8).
 - **Contrato técnico:** [protocol.md](protocol.md).
 
