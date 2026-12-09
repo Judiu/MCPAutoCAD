@@ -233,9 +233,19 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 }
 
                 List<string> updatedHatches = EvaluateAssociatedHatches(tr, pl.OwnerId, pl.ObjectId, warnings);
+                if (updatedHatches.Count > 0)
+                {
+                    db.TransactionManager.QueueForGraphicsFlush();
+                }
+
                 Dictionary<string, object?> despues = Snapshot(pl);
                 string capa = pl.Layer;
                 tr.Commit();
+                if (updatedHatches.Count > 0)
+                {
+                    HatchHandler.TryUpdateScreen(doc);
+                }
+
                 return BuildResponse(pid, CleanWrite.Mode.Write, ins, warnings, p.Handle, capa, res.Espacio, res.NUsuario, antes, despues, updatedHatches);
             }
         }
@@ -332,6 +342,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 {
                     h.UpgradeOpen();
                     h.EvaluateHatch(true);
+                    h.RecordGraphicsModified(true);
                     updated.Add(hatchHandle);
                 }
                 catch (Autodesk.AutoCAD.Runtime.Exception ex)

@@ -931,6 +931,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 Paso = "EvaluateHatch";
                 hatch.EvaluateHatch(true);
                 hatch.RecordGraphicsModified(true);
+                db.TransactionManager.QueueForGraphicsFlush();
 
                 string? ordenConservadoDe = null;
                 if (!orderRefId.IsNull && !orderRefId.IsErased)
@@ -971,6 +972,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 };
 
                 tr.Commit();
+                TryUpdateScreen(doc);
                 Dictionary<string, object?> r = DrawWrite.Response(pid, new List<string> { handle }, layer, resolved.Name, ins, warnings);
                 r["entidad"] = entidad;
                 return r;
@@ -1146,6 +1148,19 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             bulges.Add(0.0);
             Paso = paso;
             hatch.AppendLoop(loopType, pts, bulges);
+        }
+
+        /// <summary>Fuerza la actualización de pantalla en el editor tras modificar HATCH (Fallo 70).</summary>
+        internal static void TryUpdateScreen(Document doc)
+        {
+            try
+            {
+                doc.Editor.UpdateScreen();
+            }
+            catch (Autodesk.AutoCAD.Runtime.Exception)
+            {
+                // Ignorado si no hay ventana gráfica interactiva (p. ej. consola headless).
+            }
         }
 
         private static string SafePatternName(Hatch h, string fallback)

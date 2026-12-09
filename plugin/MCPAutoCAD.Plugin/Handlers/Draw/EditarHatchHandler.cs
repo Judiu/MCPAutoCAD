@@ -608,9 +608,11 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
 
                 hatch.EvaluateHatch(true);
                 hatch.RecordGraphicsModified(true);
+                db.TransactionManager.QueueForGraphicsFlush();
                 Dictionary<string, object?> despues = BuildHatchSnapshot(hatch, ReadLoopSnapshots(tr, hatch));
                 string capa = hatch.Layer;
                 tr.Commit();
+                HatchHandler.TryUpdateScreen(doc);
                 return BuildResponse(pid, CleanWrite.Mode.Write, ins, warnings, p.Handle, capa, res.Espacio, res.NUsuario, antes, despues, BuildChanges(summary, targetStyle));
             }
         }
