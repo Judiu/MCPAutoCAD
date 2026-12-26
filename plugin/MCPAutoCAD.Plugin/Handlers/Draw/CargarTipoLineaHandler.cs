@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
@@ -51,10 +52,12 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""pid"": { ""type"": ""integer"" },
     ""escrito"": { ""type"": ""boolean"" },
     ""cargados"": { ""type"": ""array"", ""items"": { ""type"": ""object"", ""properties"": {
-      ""nombre"": { ""type"": ""string"" }, ""archivo"": { ""type"": ""string"" } } } },
+      ""nombre"": { ""type"": ""string"" }, ""archivo"": { ""type"": ""string"" }, ""ruta"": { ""type"": [""string"", ""null""] }, ""alias_origen"": { ""type"": [""string"", ""null""] } } } },
     ""ya_cargados"": { ""type"": ""array"", ""items"": { ""type"": ""string"" } },
     ""no_encontrados"": { ""type"": ""array"", ""items"": { ""type"": ""string"" } },
     ""disponibles_en_dibujo"": { ""type"": ""array"", ""items"": { ""type"": ""string"" } },
+    ""archivos_consultados"": { ""type"": ""array"", ""items"": { ""type"": ""object"", ""properties"": {
+      ""archivo"": { ""type"": ""string"" }, ""ruta"": { ""type"": [""string"", ""null""] }, ""nombres"": { ""type"": ""array"", ""items"": { ""type"": ""string"" } } } } },
     ""insunits"": { ""type"": ""integer"" },
     ""unidades"": { ""type"": ""string"" },
     ""advertencias"": { ""type"": ""array"", ""items"": { ""type"": ""string"" } }
@@ -194,6 +197,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     alreadyLoaded,
                     new List<string>(),
                     CambiarPropiedadesHandler.LoadedLinetypes(db),
+                    new List<Dictionary<string, object?>>(),
                     ins,
                     warnings);
             }
@@ -203,20 +207,44 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 Database writeDb = d.Database;
                 var loaded = new List<Dictionary<string, object?>>();
                 var notFound = new List<string>();
+                var consultedByFile = new Dictionary<string, Dictionary<string, object?>>(StringComparer.OrdinalIgnoreCase);
                 foreach (string n in pending)
                 {
-                    if (CambiarPropiedadesHandler.TryEnsureLinetypeLoaded(writeDb, n, p.Archivo, out string? file))
+                    if (CambiarPropiedadesHandler.TryEnsureLinetypeLoaded(writeDb, n, p.Archivo, out CambiarPropiedadesHandler.LinetypeLoadInfo info))
                     {
+                        string realName = CambiarPropiedadesHandler.LoadedName(writeDb, n) ?? n;
+                        string usedFile = info.Archivo ?? (p.Archivo ?? EntityPropertyRules.LinetypeFileFor(AcadUtil.Measurement(writeDb)));
                         loaded.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
                         {
-                            ["nombre"] = CambiarPropiedadesHandler.LoadedName(writeDb, n) ?? n,
-                            ["archivo"] = file ?? (p.Archivo ?? EntityPropertyRules.LinetypeFileFor(AcadUtil.Measurement(writeDb))),
+                            ["nombre"] = realName,
+                            ["archivo"] = usedFile,
+                            ["ruta"] = info.RutaResuelta,
+                            ["alias_origen"] = info.AliasOrigen,
                         });
+                        if (info.AliasOrigen != null)
+                        {
+                            warnings.Add("tipo_linea: '" + realName + "' se cargó desde el equivalente localizado '" + info.AliasOrigen + "' en " + usedFile + ".");
+                        }
                     }
                     else
                     {
                         notFound.Add(n);
-                        string scope = p.Archivo ?? "acadiso.lin/acad.lin";
+                        var rutas = new List<string>();
+                        foreach ((string arch, string? ruta, List<string> nombres) in info.ArchivosConsultados)
+                        {
+                            rutas.Add(ruta ?? (arch + " (no localizado)"));
+                            if (!consultedByFile.ContainsKey(arch))
+                            {
+                                consultedByFile[arch] = new Dictionary<string, object?>(StringComparer.Ordinal)
+                                {
+                                    ["archivo"] = arch,
+                                    ["ruta"] = ruta,
+                                    ["nombres"] = nombres.Take(100).ToList(),
+                                };
+                            }
+                        }
+
+                        string scope = rutas.Count > 0 ? string.Join("; ", rutas) : (p.Archivo ?? "acadiso.lin/acad.lin");
                         warnings.Add("tipo_linea: '" + n + "' no se encontró en " + scope + ".");
                     }
                 }
@@ -228,6 +256,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     alreadyLoaded,
                     notFound,
                     CambiarPropiedadesHandler.LoadedLinetypes(writeDb),
+                    consultedByFile.Values.ToList(),
                     ins,
                     warnings);
             });
@@ -240,6 +269,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             List<string> yaCargados,
             List<string> noEncontrados,
             List<string> disponibles,
+            List<Dictionary<string, object?>> archivosConsultados,
             int ins,
             List<string> warnings)
         {
@@ -251,6 +281,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 ["ya_cargados"] = yaCargados,
                 ["no_encontrados"] = noEncontrados,
                 ["disponibles_en_dibujo"] = disponibles,
+                ["archivos_consultados"] = archivosConsultados,
                 ["insunits"] = ins,
                 ["unidades"] = UnitsTable.Name(ins),
                 ["advertencias"] = warnings,

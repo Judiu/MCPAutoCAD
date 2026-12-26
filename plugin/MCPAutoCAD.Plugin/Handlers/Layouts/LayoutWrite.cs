@@ -290,6 +290,49 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
             };
         }
 
+        /// <summary>
+        /// Actualiza <c>PLIMMIN</c>/<c>PLIMMAX</c> del espacio papel al tamaño real del papel cuando el layout YA es la pestaña
+        /// activa (sin cambiar de pestaña), la configuración no es de tipo ventana y tiene escala fija (Fallos 78 y 80).
+        /// Para layouts inactivos, <see cref="ViewportPaper.CheckOnPaper"/> usa <c>EffectivePaperLimits</c>.
+        /// </summary>
+        public static bool SyncPaperLimits(Database db, Layout layout)
+        {
+            try
+            {
+                if (layout.PlotType == PlotType.Window)
+                {
+                    return false;
+                }
+
+                if (AcadUtil.GetIntSysVar("TILEMODE") != 0 || !IsCurrent(layout.LayoutName, CurrentTab()))
+                {
+                    return false;
+                }
+
+                (double? paperMm, string _) = ListarLayoutsHandler.PlotScale(layout);
+                if (paperMm == null || !(paperMm.Value > 0) || !double.IsFinite(paperMm.Value))
+                {
+                    return false;
+                }
+
+                bool rotated = layout.PlotRotation == PlotRotation.Degrees090 || layout.PlotRotation == PlotRotation.Degrees270;
+                double wMm = rotated ? layout.PlotPaperSize.Y : layout.PlotPaperSize.X;
+                double hMm = rotated ? layout.PlotPaperSize.X : layout.PlotPaperSize.Y;
+                if (!(wMm > 0) || !(hMm > 0) || !double.IsFinite(wMm) || !double.IsFinite(hMm))
+                {
+                    return false;
+                }
+
+                db.Plimmin = Autodesk.AutoCAD.Geometry.Point2d.Origin;
+                db.Plimmax = new Autodesk.AutoCAD.Geometry.Point2d(wMm / paperMm.Value, hMm / paperMm.Value);
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
         /// <summary>Convierte ArgumentException de GeometryCore en INVALID_PARAMS.</summary>
         public static T Checked<T>(Func<T> f)
         {

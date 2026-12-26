@@ -305,8 +305,10 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
             {
                 try
                 {
-                    BBox2 w = ViewportWindow.FromViewportTarget(
-                        vp.ViewTarget.X, vp.ViewTarget.Y, vp.ViewCenter.X, vp.ViewCenter.Y, vp.ViewHeight, vp.Width, vp.Height, vp.TwistAngle);
+                    (double mx, double my) = ViewportPlanner.ViewportCenterWcs(
+                        vp.ViewTarget.X, vp.ViewTarget.Y, vp.ViewCenter.X, vp.ViewCenter.Y, vp.TwistAngle);
+                    BBox2 w = ViewportWindow.FromViewport(
+                        mx, my, vp.ViewHeight, vp.Width, vp.Height, vp.TwistAngle);
                     window = w.ToArray2D();
                 }
                 catch (Exception)
@@ -374,6 +376,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
                 ["factor_escala"] = AcadUtil.NumberOrNull(custom),
                 ["escala"] = den == null ? null : LayoutRules.ScaleLabel(std ?? Math.Round(den.Value, 2)),
                 ["escala_estandar"] = std != null,
+                ["giro"] = AcadUtil.NumberOrNull(AcadUtil.ToDegrees360(vp.TwistAngle)),
                 ["bloqueado"] = vp.Locked,
                 ["encendido"] = ViewportWindow.ResolveViewportOn(isCurrentLayout, vp.On, vp.Number),
                 ["capas_congeladas"] = frozen,

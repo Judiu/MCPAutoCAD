@@ -31,8 +31,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     /// </summary>
     internal sealed class CrearCapaHandler : IToolHandler
     {
-        private static readonly string[] Allowed = { "nombre", "capas", "libre", "color", "tipo_linea", "grosor", "transparencia", "confirmar" };
-        private static readonly string[] BatchItemAllowed = { "nombre", "libre", "color", "tipo_linea", "grosor", "transparencia" };
+        private static readonly string[] Allowed = { "nombre", "capas", "libre", "color", "tipo_linea", "grosor", "transparencia", "imprimir", "confirmar" };
+        private static readonly string[] BatchItemAllowed = { "nombre", "libre", "color", "tipo_linea", "grosor", "transparencia", "imprimir" };
 
         /// <summary>Propiedades por defecto de una capa cuyo nombre no está en lps.json: ACI 7, Continuous, grosor Default, imprimible.</summary>
         private static readonly LayerSpec LibreDefault = new LayerSpec(7, "Continuous", -3, true);
@@ -61,10 +61,13 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         private const string SchemaGrosorLayer =
             @"{ ""type"": ""integer"", ""minimum"": -3, ""maximum"": 211, ""description"": ""Grosor de AutoCAD en centésimas de mm (0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211) o -3 Default (ByLayer y ByBlock no valen en una capa)."" }";
 
+        private const string SchemaImprimirLayer =
+            @"{ ""type"": ""boolean"", ""description"": ""true = la capa se imprime (defecto según lps.json o true); false = no se imprime (p. ej. A-VPRT para viewports)."" }";
+
         public JsonElement InputSchema { get; } = Schema.Parse(@"{
   ""type"": ""object"",
   ""properties"": {
-    ""nombre"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 255, ""description"": ""Una sola capa: concepto de lps.json (muros, cotas, textos, ejes, columnas, vigas, puertas, ventanas, filos, achurados, mobiliario_fijo, sanitarios, estructura, mamposteria, niveles, escaleras, proyeccion, rotulo), nombre de capas_permitidas/capas_mcp, nombre MCP-*, o cualquier nombre válido (si no está en el estándar se rechaza salvo libre: true). Excluyente con 'capas'."" },
+    ""nombre"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 255, ""description"": ""Una sola capa: concepto de lps.json (muros, cotas, textos, ejes, columnas, vigas, puertas, ventanas, filos, achurados, mobiliario_fijo, sanitarios, estructura, mamposteria, niveles, escaleras, proyeccion, rotulo), nombre de capas_permitidas/capas_mcp, nombre MCP-*, o cualquier nombre válido (si no está en el estándar se rechaza salvo libre: true). Si ya existe una capa con ese nombre exacto, se prioriza sobre el concepto. Excluyente con 'capas'."" },
     ""capas"": {
       ""type"": ""array"",
       ""minItems"": 1,
@@ -80,20 +83,22 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
               ""color"": " + SchemaColorLayer + @",
               ""tipo_linea"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 255 },
               ""grosor"": " + SchemaGrosorLayer + @",
-              ""transparencia"": { ""type"": ""integer"", ""minimum"": 0, ""maximum"": 90 }
+              ""transparencia"": { ""type"": ""integer"", ""minimum"": 0, ""maximum"": 90 },
+              ""imprimir"": " + SchemaImprimirLayer + @"
             },
             ""required"": [""nombre""],
             ""additionalProperties"": false
           }
         ]
       },
-      ""description"": ""Modo lote (excluyente con 'nombre'): 1 a 100 capas a crear o modificar en un solo paso de deshacer. Cada entrada puede ser un nombre/concepto/patrón (*, ?) o un objeto {nombre, libre?, color?, tipo_linea?, grosor?, transparencia?} que hereda los valores globales como defecto.""
+      ""description"": ""Modo lote (excluyente con 'nombre'): 1 a 100 capas a crear o modificar en un solo paso de deshacer. Cada entrada puede ser un nombre/concepto/patrón (*, ?) o un objeto {nombre, libre?, color?, tipo_linea?, grosor?, transparencia?, imprimir?} que hereda los valores globales como defecto.""
     },
     ""libre"": { ""type"": ""boolean"", ""default"": false, ""description"": ""true: 'nombre' se usa tal cual, aunque coincida con un concepto de lps.json (p. ej. 'achurados' crea la capa 'achurados' y no la capa del concepto). En lote actúa como valor por defecto."" },
     ""color"": " + SchemaColorLayer + @",
-    ""tipo_linea"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 255, ""description"": ""Tipo de línea de la capa (p. ej. Continuous, DASHDOT, DASHED, CENTER). Si no está cargado en el dibujo, al escribir se intenta cargar automáticamente de acadiso.lin/acad.lin; si tampoco existe allí se usa Continuous y se avisa. En lote actúa como valor por defecto."" },
+    ""tipo_linea"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 255, ""description"": ""Tipo de línea de la capa (p. ej. Continuous, DASHDOT, DASHED, CENTER). Si no está cargado en el dibujo, al escribir se intenta cargar automáticamente de acadiso.lin/acad.lin (incluidos nombres localizados); si tampoco existe allí se usa Continuous y se avisa. En lote actúa como valor por defecto."" },
     ""grosor"": " + SchemaGrosorLayer + @",
     ""transparencia"": { ""type"": ""integer"", ""minimum"": 0, ""maximum"": 90, ""description"": ""Porcentaje de transparencia (0 = opaca). En lote actúa como valor por defecto."" },
+    ""imprimir"": " + SchemaImprimirLayer + @",
     ""confirmar"": { ""type"": ""boolean"", ""default"": false, ""description"": ""true = aplicar las propiedades pedidas a capas que YA EXISTEN con otras propiedades. Sin él, las capas existentes con cambios no se modifican y se devuelven sus diferencias antes/después."" }
   },
   ""additionalProperties"": false
@@ -135,7 +140,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         /// <summary>Especificación individual de capa ya validada (sin AutoCAD).</summary>
         private sealed class LayerItem
         {
-            public LayerItem(string nombre, bool libre, int? aci, (int R, int G, int B)? rgb, string? tipoLinea, int? grosor, int? transparencia)
+            public LayerItem(string nombre, bool libre, int? aci, (int R, int G, int B)? rgb, string? tipoLinea, int? grosor, int? transparencia, bool? imprimir)
             {
                 Nombre = nombre;
                 Libre = libre;
@@ -144,6 +149,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 TipoLinea = tipoLinea;
                 Grosor = grosor;
                 Transparencia = transparencia;
+                Imprimir = imprimir;
             }
 
             public string Nombre { get; }
@@ -153,6 +159,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             public string? TipoLinea { get; }
             public int? Grosor { get; }
             public int? Transparencia { get; }
+            public bool? Imprimir { get; }
         }
 
         /// <summary>Parámetros ya leídos (sin AutoCAD): modo singular o lote.</summary>
@@ -228,12 +235,13 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             string? defTipo = ParamReader.OptionalString(p, "tipo_linea", 1, 255);
             int? defGrosor = ReadGrosor(p, "");
             int? defTransp = ParamReader.OptionalInt(p, "transparencia", 0, LayerProps.MaxTransparenciaPct);
+            bool? defImprimir = ParamReader.OptionalBool(p, "imprimir");
             bool confirmar = ParamReader.OptionalBool(p, "confirmar") ?? false;
 
             if (hasNombre)
             {
                 string nombre = ParamReader.RequiredText(p, "nombre", 1, 255);
-                var single = new LayerItem(nombre, defLibre, defAci, defRgb, defTipo, defGrosor, defTransp);
+                var single = new LayerItem(nombre, defLibre, defAci, defRgb, defTipo, defGrosor, defTransp, defImprimir);
                 return new Params(single, null, confirmar);
             }
 
@@ -256,7 +264,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                         throw ToolException.InvalidParams(prefix.TrimEnd('.') + ": el nombre de capa debe tener entre 1 y 255 caracteres");
                     }
 
-                    items.Add(new LayerItem(n, defLibre, defAci, defRgb, defTipo, defGrosor, defTransp));
+                    items.Add(new LayerItem(n, defLibre, defAci, defRgb, defTipo, defGrosor, defTransp, defImprimir));
                 }
                 else if (el.ValueKind == JsonValueKind.Object)
                 {
@@ -271,7 +279,10 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     int? transp = ParamReader.Has(el, "transparencia")
                         ? OptionalIntPrefixed(el, "transparencia", 0, LayerProps.MaxTransparenciaPct, prefix)
                         : defTransp;
-                    items.Add(new LayerItem(n, libre, aci, rgb, tipo, grosor, transp));
+                    bool? imprimir = ParamReader.Has(el, "imprimir")
+                        ? OptionalBoolPrefixed(el, "imprimir", prefix)
+                        : defImprimir;
+                    items.Add(new LayerItem(n, libre, aci, rgb, tipo, grosor, transp, imprimir));
                 }
                 else
                 {
@@ -394,17 +405,18 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             }
 
             LayerItem item = p.Singular!;
-            Resolved nr = Resolve(item);
-            if (!nr.Estandar)
-            {
-                warnings.Add(
-                    "capa '" + nr.Nombre + "' no sigue el estándar LPS (lps.json): no es un concepto, ni capas_permitidas/capas_mcp, ni MCP-*.");
-            }
-
-            // Lectura previa SIN efectos (regla 9): si existe, se compara y se responde sin UndoGroup salvo confirmar.
+            Resolved nr;
+            // Lectura previa SIN efectos (regla 9): si existe (priorizando nombre literal, Fallo 81), se compara y se responde sin UndoGroup salvo confirmar.
             using (Transaction tr = db.TransactionManager.StartOpenCloseTransaction())
             {
                 var table = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+                nr = Resolve(item, table);
+                if (!nr.Estandar)
+                {
+                    warnings.Add(
+                        "capa '" + nr.Nombre + "' no sigue el estándar LPS (lps.json): no es un concepto, ni capas_permitidas/capas_mcp, ni MCP-*.");
+                }
+
                 ObjectId id = McpLayerFactory.FindLayer(table, nr.Nombre);
                 if (!id.IsNull)
                 {
@@ -585,7 +597,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     continue;
                 }
 
-                Resolved resolved = Resolve(item);
+                Resolved resolved = Resolve(item, table);
                 if (!seen.Add(resolved.Nombre))
                 {
                     throw ToolException.InvalidParams("capas: la capa '" + resolved.Nombre + "' aparece repetida en el lote");
@@ -660,22 +672,33 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             }
         }
 
-        /// <summary>Resuelve el nombre: libre → literal (propiedades del estándar si el nombre está en él); si no, <see cref="DrawLayerFactory.Plan"/>.</summary>
-        private static Resolved Resolve(LayerItem item)
+        /// <summary>Resuelve el nombre priorizando una capa existente con ese nombre literal (Fallo 81); libre → literal; si no, <see cref="DrawLayerFactory.Plan"/>.</summary>
+        private static Resolved Resolve(LayerItem item, LayerTable? table = null)
         {
+            string trimmed = item.Nombre.Trim();
             if (item.Libre)
             {
-                string literal = item.Nombre.Trim();
-                if (literal.Length == 0)
+                if (trimmed.Length == 0)
                 {
                     throw ToolException.InvalidParams(LayerResolver.InvalidName);
                 }
 
-                LayerSpec? spec = LayerResolver.SpecFor(literal, AuditSupport.LayerRules);
-                return new Resolved(literal, LayerPlan.OrigenNombre, spec, IsStandard(literal, spec));
+                LayerSpec? spec = LayerResolver.SpecFor(trimmed, AuditSupport.LayerRules);
+                return new Resolved(trimmed, LayerPlan.OrigenNombre, spec, IsStandard(trimmed, spec));
             }
 
-            LayerPlan plan = DrawLayerFactory.Plan(item.Nombre, null);
+            LayerPlan plan;
+            try
+            {
+                plan = table != null
+                    ? LayerResolver.Resolve(item.Nombre, null, AuditSupport.LayerRules, name => !McpLayerFactory.FindLayer(table, name).IsNull)
+                    : DrawLayerFactory.Plan(item.Nombre, null);
+            }
+            catch (ArgumentException ex)
+            {
+                throw ToolException.InvalidParams(ex.Message);
+            }
+
             return new Resolved(plan.Nombre, plan.Origen, plan.Especificacion, IsStandard(plan.Nombre, plan.Especificacion));
         }
 
@@ -727,7 +750,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 }
             }
 
-            return new LayerProps.Request(color, tipo, item.Grosor, item.Transparencia);
+            return new LayerProps.Request(color, tipo, item.Grosor, item.Transparencia, item.Imprimir);
         }
 
         private static void PreloadLinetypes(Database db, IEnumerable<string?> names, List<string> warnings)
@@ -759,7 +782,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             Color c = ltr.Color;
             string color = c.IsByAci ? LayerProps.FormatAci(c.ColorIndex) : LayerProps.FormatRgb(c.Red, c.Green, c.Blue);
             int transp = ltr.Transparency.IsByAlpha ? LayerProps.PercentFromAlpha(ltr.Transparency.Alpha) : 0;
-            return new LayerProps.Values(color, LinetypeName(ltr, tr), (int)ltr.LineWeight, transp);
+            return new LayerProps.Values(color, LinetypeName(ltr, tr), (int)ltr.LineWeight, transp, ltr.IsPlottable);
         }
 
         private static string LinetypeName(LayerTableRecord ltr, Transaction tr)
@@ -880,7 +903,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 Color = ColorOf(aciCreate, item.Rgb, baseAci),
                 LinetypeObjectId = ResolveLinetype(db, tr, item.TipoLinea ?? basis.TipoLinea, nr.Nombre, warnings),
                 LineWeight = (LineWeight)(LayerProps.IsValidLineWeight(grosor) ? grosor : -3),
-                IsPlottable = basis.Plot,
+                IsPlottable = item.Imprimir ?? basis.Plot,
             };
 
             table.UpgradeOpen();
@@ -951,6 +974,11 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             if (item.Transparencia.HasValue)
             {
                 ltr.Transparency = new Transparency(LayerProps.AlphaFromPercent(item.Transparencia.Value));
+            }
+
+            if (item.Imprimir.HasValue)
+            {
+                ltr.IsPlottable = item.Imprimir.Value;
             }
         }
 
@@ -1024,7 +1052,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 ["tipo_linea"] = item.TipoLinea ?? basis.TipoLinea,
                 ["grosor"] = grosor,
                 ["transparencia"] = item.Transparencia ?? 0,
-                ["plot"] = basis.Plot,
+                ["plot"] = item.Imprimir ?? basis.Plot,
                 ["bloqueada"] = false,
                 ["congelada"] = false,
                 ["apagada"] = false,

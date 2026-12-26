@@ -64,10 +64,12 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         /// entidades fuera de capas MCP-*. La primera comprobación que falla lanza <see cref="ToolException"/>.
         /// <paramref name="permitirCapaBloqueada"/> (fallo 43): solo copiar con permitir_origen_bloqueado; el origen no se
         /// modifica.
+        /// <paramref name="permitirViewportsFlotantes"/> (fallos 78 y 80): permite borrar/reordenar viewports flotantes de dibujo
+        /// (nunca el viewport raíz n.º 1 del espacio papel), exigiendo confirmar: true aunque estén en capas MCP-*.
         /// </summary>
         public static Resolved Resolve(
             Database db, Transaction tr, IReadOnlyList<string> handles, bool confirmar, List<string> advertencias,
-            bool permitirCapaBloqueada = false)
+            bool permitirCapaBloqueada = false, bool permitirViewportsFlotantes = false)
         {
             // Paso 1: todos los handles existen y son entidades.
             var entities = new List<(ObjectId id, Entity e)>(handles.Count);
@@ -85,10 +87,17 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             // Lectura de los datos de cada entidad (capa, tipo, propietario).
             var items = new List<Item>(entities.Count);
             var infos = new List<EntityInfo>(entities.Count);
+            var paperVpCache = new Dictionary<ObjectId, ObjectId>();
+            var floatingViewports = new List<(string handle, string capa)>();
             for (int i = 0; i < entities.Count; i++)
             {
                 (ObjectId id, Entity e) = entities[i];
-                EntityInfo info = BuildInfo(e, handles[i], tr);
+                EntityInfo info = BuildInfo(e, handles[i], tr, paperVpCache, permitirViewportsFlotantes, out bool isFloatingVp);
+                if (isFloatingVp)
+                {
+                    floatingViewports.Add((handles[i], info.Capa));
+                }
+
                 infos.Add(info);
                 items.Add(new Item(id, e, info));
             }
@@ -123,7 +132,20 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 advertencias.Add(EntityProtection.FrozenOrOffWarning(frozen));
             }
 
-            // Paso 5: protección de las entidades del usuario.
+            // Paso 5: protección de viewports flotantes (exige confirmar: true incluso si están en capa MCP-*) y entidades del usuario.
+            if (permitirViewportsFlotantes && floatingViewports.Count > 0 && !confirmar)
+            {
+                var ejemplosVp = new List<Dictionary<string, object?>>();
+                for (int k = 0; k < floatingViewports.Count && k < EntityProtection.MaxExamples; k++)
+                {
+                    ejemplosVp.Add(new Dictionary<string, object?> { ["handle"] = floatingViewports[k].handle, ["capa"] = floatingViewports[k].capa });
+                }
+
+                throw ToolException.InvalidParams(
+                    "confirmar: la selección incluye " + floatingViewports.Count + " viewport(s) de dibujo; pase confirmar: true para modificarlos",
+                    new Dictionary<string, object?> { ["n_viewports"] = floatingViewports.Count, ["ejemplos"] = ejemplosVp });
+            }
+
             int nUsuario = EntityProtection.CountUser(infos);
             string? confirm = EntityProtection.RequireConfirmation(infos, confirmar);
             if (confirm != null)
@@ -155,8 +177,15 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         }
 
         /// <summary>Datos de §5D.8 de una entidad: capa (bloqueada / xref / congelada o apagada), tipo y propietario.</summary>
-        private static EntityInfo BuildInfo(Entity e, string handle, Transaction tr)
+        private static EntityInfo BuildInfo(
+            Entity e,
+            string handle,
+            Transaction tr,
+            Dictionary<ObjectId, ObjectId> paperVpCache,
+            bool permitirViewportsFlotantes,
+            out bool isFloatingViewport)
         {
+            isFloatingViewport = false;
             string capa = e.Layer;
             bool locked = false;
             bool xref = capa.IndexOf('|') >= 0;
@@ -195,7 +224,18 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 inBlock = espacio.StartsWith(SpaceResolver.BlockPrefix, StringComparison.Ordinal);
                 bool ownerIsLayout = owner.IsLayout
                     && !string.Equals(owner.Name, BlockTableRecord.ModelSpace, StringComparison.OrdinalIgnoreCase);
-                paperViewport = e is Viewport && ownerIsLayout;
+                if (e is Viewport && ownerIsLayout)
+                {
+                    if (!paperVpCache.TryGetValue(owner.ObjectId, out ObjectId paperVpId))
+                    {
+                        paperVpId = Audit.LayoutViewports.PaperViewportId(tr, owner);
+                        paperVpCache[owner.ObjectId] = paperVpId;
+                    }
+
+                    bool isRootPaperVp = paperVpId.IsNull || e.ObjectId == paperVpId;
+                    isFloatingViewport = !isRootPaperVp;
+                    paperViewport = isRootPaperVp || !permitirViewportsFlotantes;
+                }
             }
             else
             {

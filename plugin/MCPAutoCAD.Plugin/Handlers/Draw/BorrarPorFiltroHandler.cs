@@ -34,7 +34,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     /// </summary>
     internal sealed class BorrarPorFiltroHandler : IToolHandler
     {
-        private static readonly string[] Allowed = { "espacio", "capas", "tipos", "bbox", "modo_bbox", "confirmar", "n_esperado" };
+        private static readonly string[] Allowed = { "espacio", "capas", "tipos", "bbox", "modo_bbox", "incluir_viewports", "confirmar", "n_esperado" };
 
         public string Name => "borrar_por_filtro";
 
@@ -62,6 +62,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     ""tipos"": { ""type"": ""array"", ""minItems"": 1, ""maxItems"": 50, ""items"": { ""type"": ""string"", ""minLength"": 1 }, ""description"": ""Tipos DXF (LINE, LWPOLYLINE, INSERT, TEXT, MTEXT, ...); se normalizan a mayúsculas."" },
     ""bbox"": " + ParamReader.SchemaBbox + @",
     ""modo_bbox"": { ""type"": ""string"", ""enum"": [""interseca"", ""dentro""], ""description"": ""Obligatorio con bbox (no tiene valor por defecto). interseca: la caja de la entidad toca o corta la ventana. dentro: la extensión entera de la entidad queda dentro de la ventana. Sin bbox no se admite."" },
+    ""incluir_viewports"": { ""type"": ""boolean"", ""default"": false, ""description"": ""true = incluir viewports flotantes de dibujo en layouts (también se incluyen si 'tipos' pide VIEWPORT explícitamente). El viewport raíz del espacio papel se omite siempre."" },
     ""confirmar"": { ""type"": ""boolean"", ""default"": false, ""description"": ""false (defecto): solo previsualiza y no modifica nada. true: borra en un solo paso de deshacer. Las entidades fuera de capas MCP-* también se borran con true; revise n_usuario en la previsualización."" },
     ""n_esperado"": { ""type"": ""integer"", ""minimum"": 0, ""maximum"": 20000, ""description"": ""Solo con confirmar: true. Pase el n_borrar de la previsualización; si el filtro coincide con otro número al confirmar, se rechaza sin borrar nada."" }
   },
@@ -108,6 +109,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             public bool Confirmar { get; set; }
 
             public int? NEsperado { get; set; }
+
+            public bool IncluirViewports { get; set; }
         }
 
         /// <summary>Capa leída una vez por LayerId.</summary>
@@ -238,7 +241,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         private static Params Parse(JsonElement p)
         {
             ParamReader.RequireObject(p, Allowed);
-            return ParseFiltros(p, "borra", "borraron");
+            Params filtros = ParseFiltros(p, "borra", "borraron");
+            filtros.IncluirViewports = ParamReader.OptionalBool(p, "incluir_viewports") ?? false;
+            return filtros;
         }
 
         /// <summary>
@@ -342,6 +347,10 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             var ids = new List<ObjectId>();
             int ilegibles = 0;
             int sinCaja = 0;
+            bool allowFloatingVp = p.IncluirViewports || (p.Tipos != null && p.Tipos.Contains("VIEWPORT"));
+            ObjectId paperVpId = space.Btr.IsLayout && !string.Equals(space.Name, SpaceResolver.ModelName, StringComparison.Ordinal)
+                ? Audit.LayoutViewports.PaperViewportId(tr, space.Btr)
+                : ObjectId.Null;
 
             // Solo las entidades de primer nivel del espacio: nunca se entra en definiciones de bloque.
             foreach (ObjectId id in space.Btr)
@@ -387,6 +396,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                         }
                     }
 
+                    bool isProtectedVp = e is Viewport && (!allowFloatingVp || paperVpId.IsNull || e.ObjectId == paperVpId);
                     var info = new EntityInfo(
                         AcadUtil.HandleToString(id.Handle),
                         capa.Name,
@@ -394,7 +404,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                         capa.Xref,
                         capa.Hidden,
                         e is AttributeReference,
-                        e is Viewport,
+                        isProtectedVp,
                         false,
                         space.Name);
                     candidatos.Add(new BorrarPorFiltroRules.Candidato(info, tipo, EsInsertXref(tr, e)));

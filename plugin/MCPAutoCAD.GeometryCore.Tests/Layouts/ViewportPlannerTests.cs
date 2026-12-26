@@ -243,6 +243,40 @@ namespace MCPAutoCAD.GeometryCore.Tests.Layouts
             Assert.False(ViewportPlanner.IsOutsideLimits(BBox2.FromCorners(0.1, 0.1, 0.9, 0.6), BBox2.FromCorners(0, 0, 1.0, 0.7)));
         }
 
+        [Fact]
+        public void LimitesEfectivos_ReemplazaDefectoPulgadasPorPapelConfigurado()
+        {
+            BBox2? eff = ViewportPlanner.EffectivePaperLimits(
+                BBox2.FromCorners(0, 0, 12, 9), 762.0, 1066.8, rotated90Or270: true, paperMmPerSpaceUnit: 1.0);
+            Assert.NotNull(eff);
+            AssertBox(BBox2.FromCorners(0, 0, 1066.8, 762.0), eff!.Value);
+
+            BBox2 custom = BBox2.FromCorners(0, 0, 1050.0, 720.0);
+            BBox2? kept = ViewportPlanner.EffectivePaperLimits(
+                custom, 762.0, 1066.8, rotated90Or270: true, paperMmPerSpaceUnit: 1.0);
+            AssertBox(custom, kept!.Value);
+        }
+
+        [Fact]
+        public void Giro90_IntercambiaDimensionesEnPapelYConservaCentroWcs()
+        {
+            BBox2 w = BBox2.FromCorners(10, 20, 22, 26); // 12 x 6 m
+            ViewportGeometry g = ViewportPlanner.FromWindow(w, 50, 1, 1, 300, 200, twistDegrees: 90);
+            Assert.Equal(90, g.TwistDegrees, 9);
+            Assert.Equal(120, g.Width, 6);
+            Assert.Equal(240, g.Height, 6);
+            Assert.Equal(16, g.ModelX, 6);
+            Assert.Equal(23, g.ModelY, 6);
+            AssertBox(w, g.ModelWindow);
+
+            (double wx, double wy) = ViewportPlanner.ViewportCenterWcs(16, 23, 0, 0, Math.PI / 2);
+            Assert.Equal(16, wx, 9);
+            Assert.Equal(23, wy, 9);
+            (double rx, double ry) = ViewportPlanner.ViewportCenterWcs(10, 20, 2, 0, Math.PI / 2);
+            Assert.Equal(10, rx, 9);
+            Assert.Equal(18, ry, 9);
+        }
+
         private static void AssertBox(BBox2 expected, BBox2 actual)
         {
             Assert.Equal(expected.Xmin, actual.Xmin, 9);

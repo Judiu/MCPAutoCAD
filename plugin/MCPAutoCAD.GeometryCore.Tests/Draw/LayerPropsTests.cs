@@ -75,5 +75,25 @@ namespace MCPAutoCAD.GeometryCore.Tests.Draw
             Assert.Single(cambios);
             Assert.Equal("RGB(10, 20, 30)", cambios[0].Despues);
         }
+
+        [Fact]
+        public void Diff_ImprimirCambiaCuandoSePideDistinto()
+        {
+            var aNoImprimir = LayerProps.Diff(Actual, new LayerProps.Request(null, null, null, null, Plot: false));
+            Assert.Single(aNoImprimir);
+            Assert.Equal("imprimir", aNoImprimir[0].Campo);
+            Assert.Equal("true", aNoImprimir[0].Antes);
+            Assert.Equal("false", aNoImprimir[0].Despues);
+
+            var actualNoPlot = Actual with { Plot = false };
+            var aImprimir = LayerProps.Diff(actualNoPlot, new LayerProps.Request(null, null, null, null, Plot: true));
+            Assert.Single(aImprimir);
+            Assert.Equal("imprimir", aImprimir[0].Campo);
+            Assert.Equal("false", aImprimir[0].Antes);
+            Assert.Equal("true", aImprimir[0].Despues);
+
+            Assert.Empty(LayerProps.Diff(actualNoPlot, new LayerProps.Request(null, null, null, null, Plot: null)));
+            Assert.Empty(LayerProps.Diff(actualNoPlot, new LayerProps.Request(null, null, null, null, Plot: false)));
+        }
     }
 }

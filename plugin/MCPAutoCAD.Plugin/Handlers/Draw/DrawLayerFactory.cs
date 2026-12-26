@@ -72,8 +72,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         /// </summary>
         public static Result Ensure(Database db, Transaction tr, string? capa, string? conceptoPorDefecto, List<string> advertencias)
         {
-            LayerPlan plan = Plan(capa, conceptoPorDefecto);
             var table = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+            LayerPlan plan = ResolveWithDrawing(capa, conceptoPorDefecto, table);
             ObjectId id = McpLayerFactory.FindLayer(table, plan.Nombre);
             if (!id.IsNull)
             {
@@ -114,6 +114,23 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             return new Result(id, ltr.Name, true, plan.Origen, plan.Concepto);
         }
 
+        /// <summary>Resuelve el plan dando prioridad a una capa existente con el nombre literal pedido (Fallo 81).</summary>
+        private static LayerPlan ResolveWithDrawing(string? capa, string? conceptoPorDefecto, LayerTable table)
+        {
+            try
+            {
+                return LayerResolver.Resolve(
+                    capa,
+                    conceptoPorDefecto,
+                    AuditSupport.LayerRules,
+                    name => !McpLayerFactory.FindLayer(table, name).IsNull);
+            }
+            catch (ArgumentException ex)
+            {
+                throw ToolException.InvalidParams(ex.Message);
+            }
+        }
+
         /// <summary>
         /// Las mismas comprobaciones que <see cref="Ensure"/> pero SIN escribir (lectura en <paramref name="tr"/>, que
         /// puede ser una StartOpenCloseTransaction previa al UndoGroup): capa existente escribible (R3.5), o inexistente
@@ -123,8 +140,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         /// </summary>
         public static LayerPlan Check(Database db, Transaction tr, string? capa, string? conceptoPorDefecto, out bool existe, List<string>? advertencias = null)
         {
-            LayerPlan plan = Plan(capa, conceptoPorDefecto);
             var table = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+            LayerPlan plan = ResolveWithDrawing(capa, conceptoPorDefecto, table);
             ObjectId id = McpLayerFactory.FindLayer(table, plan.Nombre);
             existe = !id.IsNull;
             if (existe)

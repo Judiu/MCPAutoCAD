@@ -6,6 +6,7 @@ using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
 using MCPAutoCAD.GeometryCore;
 using MCPAutoCAD.GeometryCore.Audit;
+using MCPAutoCAD.GeometryCore.Draw;
 using MCPAutoCAD.GeometryCore.Layouts;
 using MCPAutoCAD.Plugin.Bridge;
 using MCPAutoCAD.Plugin.Handlers.Clean;
@@ -28,7 +29,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
     {
         private static readonly string[] Allowed =
         {
-            "handle", "escala", "ventana_modelo", "centro_papel", "bloquear", "capa", "crear_escala_anotacion", "unidades_modelo", "unidades_papel", "forzar", "confirmar", "preview",
+            "handle", "escala", "ventana_modelo", "centro_papel", "giro", "bloquear", "capa", "crear_escala_anotacion", "unidades_modelo", "unidades_papel", "forzar", "confirmar", "preview",
         };
 
         public string Name => "ajustar_viewport";
@@ -53,6 +54,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
     ""escala"": " + LayoutWrite.SchemaEscala + @",
     ""ventana_modelo"": " + LayoutWrite.SchemaVentanaModelo + @",
     ""centro_papel"": " + LayoutWrite.SchemaCentroPapel + @",
+    ""giro"": { ""type"": ""number"", ""description"": ""Nuevo giro de vista del viewport en grados antihorarios (DVIEW/TWIST)."" },
     ""bloquear"": { ""type"": ""boolean"", ""description"": ""true/false = bloquear/desbloquear la escala. Si se omite, se conserva el bloqueo actual."" },
     ""capa"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 255, ""description"": ""Mover el viewport a esta capa (existente, concepto de lps.json o capa del estándar que se crea si falta)."" },
     ""crear_escala_anotacion"": { ""type"": ""boolean"", ""default"": true, ""description"": ""Si el dibujo no tiene una escala de anotación equivalente, crearla ('LPS 1:N') en la lista de escalas. false = no tocar la lista; solo se avisa."" },
@@ -87,6 +89,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
             public BBox2? Ventana;
             public double? PaperX;
             public double? PaperY;
+            public double? Giro;
             public bool? Bloquear;
             public string? Capa;
             public bool CrearEscala = true;
@@ -95,7 +98,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
             public bool Forzar;
             public CleanWrite.Common Common = new CleanWrite.Common(false, null);
 
-            public bool ChangesView => Denominador != null || Ventana != null;
+            public bool ChangesView => Denominador != null || Ventana != null || Giro != null;
         }
 
         public void ValidateParams(JsonElement parameters) => Parse(parameters);
@@ -128,9 +131,15 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
                 throw ToolException.InvalidParams("ventana_modelo: debe tener ancho y alto mayores que 0");
             }
 
+            double? giroRaw = ParamReader.OptionalNumber(p, "giro", double.NegativeInfinity, double.PositiveInfinity);
+            if (giroRaw.HasValue)
+            {
+                r.Giro = Angles.Normalize360(giroRaw.Value);
+            }
+
             if (!r.ChangesView && c == null && r.Bloquear == null && r.Capa == null)
             {
-                throw ToolException.InvalidParams("indique al menos uno de escala, ventana_modelo, centro_papel, bloquear o capa");
+                throw ToolException.InvalidParams("indique al menos uno de escala, ventana_modelo, centro_papel, giro, bloquear o capa");
             }
 
             if (r.Capa != null)
@@ -174,14 +183,12 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
             return (vp, layout);
         }
 
-        /// <summary>true si el viewport está en planta (dirección +Z) y sin giro.</summary>
-        private static bool PlanNoTwist(Viewport vp)
+        /// <summary>true si el viewport está en planta (dirección +Z; admite giro desde 0.10.13).</summary>
+        private static bool IsPlanView(Viewport vp)
         {
             Vector3d dir = vp.ViewDirection;
             double len = dir.Length;
-            bool plan = len > 0 && dir.Z > 0 && Math.Abs(dir.X / len) <= 1e-6 && Math.Abs(dir.Y / len) <= 1e-6;
-            double twist = vp.TwistAngle % (2 * Math.PI);
-            return plan && (Math.Abs(twist) <= 1e-9 || Math.Abs(Math.Abs(twist) - 2 * Math.PI) <= 1e-9);
+            return len > 0 && dir.Z > 0 && Math.Abs(dir.X / len) <= 1e-6 && Math.Abs(dir.Y / len) <= 1e-6;
         }
 
         private sealed class Planned
@@ -225,10 +232,10 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
                 ViewportPaper.WarnIfMeterPaper(tr, layout, paperMm, p.UnidadesPapel, warnings);
             }
 
-            bool plan = PlanNoTwist(vp);
+            bool plan = IsPlanView(vp);
             if (p.ChangesView && !plan)
             {
-                throw ToolException.InvalidParams("handle: el viewport " + p.Handle + " no está en planta o está girado; solo se admiten centro_papel, bloquear y capa");
+                throw ToolException.InvalidParams("handle: el viewport " + p.Handle + " no está en planta; solo se admiten centro_papel, bloquear y capa");
             }
 
             if ((p.ChangesView || p.PaperX != null) && vp.NonRectClipOn)
@@ -239,6 +246,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
 
             string capaActual = vp.Layer;
             string? capaNueva = p.Capa == null ? null : Draw.DrawLayerFactory.Check(db, tr, p.Capa, null, out bool _, warnings).Nombre;
+            double twistActualDeg = AcadUtil.ToDegrees360(vp.TwistAngle);
+            double twistNuevoDeg = p.Giro ?? twistActualDeg;
 
             var result = new Planned
             {
@@ -251,13 +260,17 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
             };
 
             BBox2? window = null;
+            (double modelX, double modelY)? modelCenter = null;
             if (plan)
             {
-                window = LayoutWrite.Checked(() => ViewportWindow.FromViewportTarget(
-                    vp.ViewTarget.X, vp.ViewTarget.Y, vp.ViewCenter.X, vp.ViewCenter.Y, vp.ViewHeight, vp.Width, vp.Height, vp.TwistAngle));
+                (double mx, double my) = ViewportPlanner.ViewportCenterWcs(
+                    vp.ViewTarget.X, vp.ViewTarget.Y, vp.ViewCenter.X, vp.ViewCenter.Y, vp.TwistAngle);
+                modelCenter = (mx, my);
+                window = LayoutWrite.Checked(() => ViewportWindow.FromViewport(
+                    mx, my, vp.ViewHeight, vp.Width, vp.Height, vp.TwistAngle));
             }
 
-            result.Antes = Describe(vp.CenterPoint.X, vp.CenterPoint.Y, vp.Width, vp.Height, window, vp.CustomScale, vp.Locked, capaActual, paperMm, modelMeters);
+            result.Antes = Describe(vp.CenterPoint.X, vp.CenterPoint.Y, vp.Width, vp.Height, window, vp.CustomScale, twistActualDeg, vp.Locked, capaActual, paperMm, modelMeters);
 
             if (p.ChangesView)
             {
@@ -266,30 +279,30 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
                     : vp.CustomScale;
                 if (p.Ventana is BBox2 v)
                 {
-                    result.Geo = LayoutWrite.Checked(() => ViewportPlanner.FromWindowWithScale(v, cs, result.PaperX, result.PaperY));
+                    result.Geo = LayoutWrite.Checked(() => ViewportPlanner.FromWindowWithScale(v, cs, result.PaperX, result.PaperY, twistNuevoDeg));
                 }
                 else
                 {
-                    BBox2 w = window!.Value;
+                    (double mx, double my) = modelCenter!.Value;
                     result.Geo = LayoutWrite.Checked(() => ViewportPlanner.Rescale(
-                        vp.Width, vp.Height, result.PaperX, result.PaperY, (w.Xmin + w.Xmax) / 2, (w.Ymin + w.Ymax) / 2, cs));
+                        vp.Width, vp.Height, result.PaperX, result.PaperY, mx, my, cs, twistNuevoDeg));
                 }
 
                 ViewportGeometry g = result.Geo;
                 result.Den = p.Denominador ?? (paperMm == null ? null : LayoutRules.Denominator(g.CustomScale, paperMm.Value, modelMeters));
-                result.Despues = Describe(g.PaperX, g.PaperY, g.Width, g.Height, g.ModelWindow, g.CustomScale, result.Locked, capaNueva ?? capaActual, paperMm, modelMeters);
+                result.Despues = Describe(g.PaperX, g.PaperY, g.Width, g.Height, g.ModelWindow, g.CustomScale, g.TwistDegrees, result.Locked, capaNueva ?? capaActual, paperMm, modelMeters);
             }
             else
             {
                 // Mover el viewport en el papel no cambia la zona de modelo que muestra.
-                result.Despues = Describe(result.PaperX, result.PaperY, vp.Width, vp.Height, window,vp.CustomScale, result.Locked, capaNueva ?? capaActual, paperMm, modelMeters);
+                result.Despues = Describe(result.PaperX, result.PaperY, vp.Width, vp.Height, window, vp.CustomScale, twistActualDeg, result.Locked, capaNueva ?? capaActual, paperMm, modelMeters);
             }
 
             BBox2 paperBox = LayoutWrite.Checked(() => BBox2.FromCorners(
                 result.PaperX - (result.Geo?.Width ?? vp.Width) / 2, result.PaperY - (result.Geo?.Height ?? vp.Height) / 2,
                 result.PaperX + (result.Geo?.Width ?? vp.Width) / 2, result.PaperY + (result.Geo?.Height ?? vp.Height) / 2));
             result.Solapa = ViewportPaper.Overlapping(tr, layout, paperBox, vp.ObjectId);
-            ViewportPaper.CheckOnPaper(layout, paperBox, p.Forzar, rejectWhenOutside && (p.ChangesView || p.PaperX != null), warnings);
+            ViewportPaper.CheckOnPaper(layout, paperBox, p.Forzar, rejectWhenOutside && (p.ChangesView || p.PaperX != null), warnings, paperMm);
             if (result.Solapa.Count > 0)
             {
                 warnings.Add("El viewport se cruza en el papel con " + result.Solapa.Count + " viewport(s): " + string.Join(", ", result.Solapa) + ".");
@@ -299,7 +312,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
         }
 
         private static Dictionary<string, object?> Describe(
-            double px, double py, double w, double h, BBox2? window, double cs, bool locked, string capa, double? paperMm, double? modelMeters)
+            double px, double py, double w, double h, BBox2? window, double cs, double twistDeg, bool locked, string capa, double? paperMm, double? modelMeters)
         {
             double? den = paperMm == null ? null : LayoutRules.Denominator(cs, paperMm.Value, modelMeters);
             int? std = den == null ? null : LayoutRules.MatchingStandard(den.Value);
@@ -311,6 +324,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
                 ["ventana_modelo"] = window?.ToArray2D(),
                 ["factor_escala"] = AcadUtil.NumberOrNull(cs),
                 ["escala"] = den == null ? null : LayoutRules.ScaleLabel(std ?? Math.Round(den.Value, 2)),
+                ["giro"] = AcadUtil.NumberOrNull(twistDeg),
                 ["bloqueado"] = locked,
                 ["capa"] = capa,
             };

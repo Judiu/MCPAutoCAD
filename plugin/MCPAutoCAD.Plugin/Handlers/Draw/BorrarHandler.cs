@@ -13,8 +13,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
 
         public string Description =>
             "BORRA entidades existentes (por handle) en un solo paso de deshacer (un CTRL+Z las recupera); todo o nada. " +
-            "Si alguna entidad no está en una capa MCP-* exige confirmar: true; rechaza atributos (borre el INSERT), entidades de bloques, " +
-            "viewports de papel y capas bloqueadas o de xref.";
+            "Si alguna entidad no está en una capa MCP-* o es un viewport flotante de dibujo exige confirmar: true; rechaza atributos " +
+            "(borre el INSERT), entidades de bloques, el viewport raíz del espacio papel y capas bloqueadas o de xref.";
 
         public bool RequiresDocument => true;
 
@@ -22,7 +22,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
 
         public bool RunsOnPipeThread => false;
 
-        public JsonElement InputSchema { get; } = ModifySupport.BuildSchema("");
+        public JsonElement InputSchema { get; } = ModifySupport.BuildSchemaConHandles(
+            @"{ ""type"": ""array"", ""minItems"": 1, ""maxItems"": 500, ""items"": { ""type"": ""string"", ""pattern"": ""^[0-9A-Fa-f]{1,16}$"" }, ""description"": ""Handles de las entidades a borrar (1–500, sin repetidos), todas en el mismo espacio. Permite borrar viewports flotantes de dibujo con confirmar: true; rechaza siempre el viewport raíz del espacio papel, atributos, entidades dentro de bloques y capas bloqueadas o de xref."" }",
+            "");
 
         public JsonElement? OutputSchema { get; } = ModifySupport.BuildOutputSchema("");
 

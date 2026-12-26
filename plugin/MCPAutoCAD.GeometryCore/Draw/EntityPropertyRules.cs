@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.Text;
 
 namespace MCPAutoCAD.GeometryCore.Draw
 {
@@ -271,5 +273,218 @@ namespace MCPAutoCAD.GeometryCore.Draw
             word = (text ?? "").Trim().ToLowerInvariant();
             return word == "porcapa" || word == "porbloque" || word == "defecto";
         }
+
+        // ---- Fallo 77: equivalencias EN <-> ES y lectura de archivos .lin localizados ----
+
+        /// <summary>Definición leída de un archivo <c>.lin</c> de AutoCAD.</summary>
+        public sealed record LinEntry(string Name, string Description, string PatternLine);
+
+        /// <summary>Pares estándar EN ↔ ES de AutoCAD (acad.lin / acadiso.lin localizados).</summary>
+        public static readonly IReadOnlyList<(string En, string Es)> StandardLinetypePairs = new (string, string)[]
+        {
+            ("BORDER", "MORSE_G"),
+            ("BORDER2", "MORSE_G2"),
+            ("BORDERX2", "MORSE_2"),
+            ("CENTER", "CENTRO"),
+            ("CENTER2", "CENTRO2"),
+            ("CENTERX2", "CENTROX2"),
+            ("DASHDOT", "TRAZO_Y_PUNTO"),
+            ("DASHDOT2", "TRAZO_Y_PUNTO2"),
+            ("DASHDOTX2", "TRAZO_Y_PUNTOX2"),
+            ("DASHED", "TRAZOS"),
+            ("DASHED2", "TRAZOS2"),
+            ("DASHEDX2", "TRAZOSX2"),
+            ("DIVIDE", "MORSE_D"),
+            ("DIVIDE2", "MORSE_D2"),
+            ("DIVIDEX2", "MORSE_DX2"),
+            ("DOT", "PUNTOS"),
+            ("DOT2", "PUNTOS2"),
+            ("DOTX2", "PUNTOSX2"),
+            ("HIDDEN", "LÍNEAS_OCULTAS"),
+            ("HIDDEN2", "LÍNEAS_OCULTAS2"),
+            ("HIDDENX2", "LÍNEAS_OCULTASX2"),
+            ("PHANTOM", "VALS"),
+            ("PHANTOM2", "VALS2"),
+            ("PHANTOMX2", "VALSX2"),
+            ("FENCELINE1", "LÍMITE1"),
+            ("FENCELINE2", "LÍMITE2"),
+            ("TRACKS", "VÍAS"),
+            ("BATTING", "AISLAMIENTO"),
+            ("HOT_WATER_SUPPLY", "AGUA_CALIENTE"),
+            ("GAS_LINE", "GAS"),
+        };
+
+        /// <summary>Quita diacríticos (p. ej. <c>LÍNEAS_OCULTAS</c> → <c>LINEAS_OCULTAS</c>) para comparar nombres de .lin.</summary>
+        public static string StripDiacritics(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return text;
+            }
+
+            string formD = text.Normalize(NormalizationForm.FormD);
+            var sb = new StringBuilder(formD.Length);
+            foreach (char ch in formD)
+            {
+                if (CharUnicodeInfo.GetUnicodeCategory(ch) != UnicodeCategory.NonSpacingMark)
+                {
+                    sb.Append(ch);
+                }
+            }
+
+            return sb.ToString().Normalize(NormalizationForm.FormC);
+        }
+
+        /// <summary>
+        /// Alias equivalentes EN ↔ ES para <paramref name="name"/> (sin mayúsculas ni tildes al comparar).
+        /// </summary>
+        public static IReadOnlyList<string> LinetypeAliases(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return Array.Empty<string>();
+            }
+
+            string key = StripDiacritics(name.Trim());
+            var aliases = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach ((string en, string es) in StandardLinetypePairs)
+            {
+                string enKey = StripDiacritics(en);
+                string esKey = StripDiacritics(es);
+                if (string.Equals(key, enKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (seen.Add(es))
+                    {
+                        aliases.Add(es);
+                    }
+
+                    string esNoAcc = StripDiacritics(es);
+                    if (seen.Add(esNoAcc))
+                    {
+                        aliases.Add(esNoAcc);
+                    }
+                }
+                else if (string.Equals(key, esKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (seen.Add(en))
+                    {
+                        aliases.Add(en);
+                    }
+                }
+            }
+
+            return aliases;
+        }
+
+        /// <summary>
+        /// Extrae todas las definiciones (<c>*NOMBRE,descripcion</c> + siguiente línea de patrón <c>A,...</c>) de un archivo <c>.lin</c>.
+        /// </summary>
+        public static List<LinEntry> ParseLinFile(string content)
+        {
+            var entries = new List<LinEntry>();
+            if (string.IsNullOrEmpty(content))
+            {
+                return entries;
+            }
+
+            string[] lines = content.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.Length < 2 || line[0] != '*' || line.StartsWith(";;", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                int comma = line.IndexOf(',');
+                string name = (comma >= 0 ? line.Substring(1, comma - 1) : line.Substring(1)).Trim();
+                string desc = comma >= 0 ? line.Substring(comma + 1).Trim() : "";
+                if (name.Length == 0)
+                {
+                    continue;
+                }
+
+                string? pattern = null;
+                for (int j = i + 1; j < lines.Length; j++)
+                {
+                    string next = lines[j].Trim();
+                    if (next.Length == 0 || next.StartsWith(";;", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    if (next[0] == '*')
+                    {
+                        break;
+                    }
+
+                    pattern = next;
+                    i = j;
+                    break;
+                }
+
+                if (pattern != null)
+                {
+                    entries.Add(new LinEntry(name, desc, pattern));
+                }
+            }
+
+            return entries;
+        }
+
+        /// <summary>
+        /// Busca <paramref name="requestedName"/> en <paramref name="entries"/>: (1) coincidencia exacta sin mayúsculas,
+        /// (2) sin diacríticos, (3) por alias estándar EN ↔ ES (<see cref="LinetypeAliases"/>).
+        /// </summary>
+        public static LinEntry? FindInLinEntries(IReadOnlyList<LinEntry> entries, string requestedName, out bool viaAlias)
+        {
+            viaAlias = false;
+            if (entries == null || entries.Count == 0 || string.IsNullOrWhiteSpace(requestedName))
+            {
+                return null;
+            }
+
+            string target = requestedName.Trim();
+            foreach (LinEntry e in entries)
+            {
+                if (string.Equals(e.Name, target, StringComparison.OrdinalIgnoreCase))
+                {
+                    return e;
+                }
+            }
+
+            string targetNoAcc = StripDiacritics(target);
+            foreach (LinEntry e in entries)
+            {
+                if (string.Equals(StripDiacritics(e.Name), targetNoAcc, StringComparison.OrdinalIgnoreCase))
+                {
+                    viaAlias = !string.Equals(e.Name, target, StringComparison.OrdinalIgnoreCase);
+                    return e;
+                }
+            }
+
+            IReadOnlyList<string> aliases = LinetypeAliases(target);
+            foreach (string alias in aliases)
+            {
+                string aliasNoAcc = StripDiacritics(alias);
+                foreach (LinEntry e in entries)
+                {
+                    if (string.Equals(e.Name, alias, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(StripDiacritics(e.Name), aliasNoAcc, StringComparison.OrdinalIgnoreCase))
+                    {
+                        viaAlias = true;
+                        return e;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>Contenido mínimo de un archivo <c>.lin</c> temporal para cargar <paramref name="source"/> con el nombre <paramref name="targetName"/>.</summary>
+        public static string BuildAliasedLinContent(string targetName, LinEntry source) =>
+            "*" + targetName.Trim() + "," + source.Description + "\r\n" + source.PatternLine + "\r\n";
     }
 }

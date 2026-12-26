@@ -119,5 +119,36 @@ namespace MCPAutoCAD.GeometryCore.Tests.Draw
         {
             Assert.Equal("MUROS", LayerResolver.Resolve("  muros ", null, Rules()).Nombre);
         }
+
+        [Fact]
+        public void SobrecargaExisteEnDibujo_PriorizaCapaLiteralSobreConcepto()
+        {
+            LayerPlan p = LayerResolver.Resolve(
+                "muros",
+                null,
+                Rules(),
+                nombre => string.Equals(nombre, "muros", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal("muros", p.Nombre);
+            Assert.Equal(LayerPlan.OrigenNombre, p.Origen);
+            Assert.Null(p.Concepto);
+        }
+
+        [Fact]
+        public void SobrecargaExisteEnDibujo_SiNoExisteUsaConcepto()
+        {
+            LayerPlan p = LayerResolver.Resolve("muros", null, Rules(), _ => false);
+            Assert.Equal("MUROS", p.Nombre);
+            Assert.Equal(LayerPlan.OrigenConcepto, p.Origen);
+            Assert.Equal("muros", p.Concepto);
+        }
+
+        [Fact]
+        public void SobrecargaExisteEnDibujo_SinCapaUsaConceptoPorDefecto()
+        {
+            LayerPlan p = LayerResolver.Resolve(null, "cotas", Rules(), _ => true);
+            Assert.Equal("Cotas", p.Nombre);
+            Assert.Equal(LayerPlan.OrigenDefecto, p.Origen);
+            Assert.Equal("cotas", p.Concepto);
+        }
     }
 }

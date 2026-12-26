@@ -213,6 +213,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
         private static string? Apply(PlotSettings ps, Params p, List<string> warnings)
         {
             PlotSettingsValidator psv = PlotSettingsValidator.Current;
+            PlotType prevPlotType = ps.PlotType;
             string currentDevice = ps.PlotConfigurationName;
             string originalMedia = ps.CanonicalMediaName;
             bool changeDevice = p.Impresora != null && !string.Equals(p.Impresora, currentDevice, StringComparison.OrdinalIgnoreCase);
@@ -308,6 +309,13 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
                 }
 
                 psv.SetPlotType(ps, newType);
+                if (prevPlotType == PlotType.Window && newType == PlotType.Layout && p.Desfase == null
+                    && (Math.Abs(ps.PlotOrigin.X) > 1e-6 || Math.Abs(ps.PlotOrigin.Y) > 1e-6))
+                {
+                    // Fallo 80: al pasar de ventana a presentación, AutoCAD conserva el origen de la ventana anterior.
+                    psv.SetPlotOrigin(ps, new Autodesk.AutoCAD.Geometry.Point2d(0, 0));
+                    warnings.Add("Al cambiar area_impresion de 'ventana' a 'presentacion' se restableció el desfase heredado a [0, 0] mm.");
+                }
             }
 
             if (p.Metros)
@@ -502,6 +510,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
                     {
                         layout.UpgradeOpen();
                         layout.CopyFrom(ps);
+                        LayoutWrite.SyncPaperLimits(d.Database, layout);
                     });
                     tr.Commit();
                     return Build(CleanWrite.Mode.Write, warnings, plan.nombre, plan.antes, plan.despues, plan.local, true, true);

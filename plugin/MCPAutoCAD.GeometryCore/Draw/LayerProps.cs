@@ -47,10 +47,10 @@ namespace MCPAutoCAD.GeometryCore.Draw
             + b.ToString(CultureInfo.InvariantCulture) + ")";
 
         /// <summary>Estado de una capa con las propiedades que crear_capa sabe fijar. Textos ya formateados.</summary>
-        public sealed record Values(string Color, string TipoLinea, int Grosor, int TransparenciaPct);
+        public sealed record Values(string Color, string TipoLinea, int Grosor, int TransparenciaPct, bool Plot = true);
 
         /// <summary>Propiedades pedidas; null = no se pidió (no se compara ni se cambia).</summary>
-        public sealed record Request(string? Color, string? TipoLinea, int? Grosor, int? TransparenciaPct);
+        public sealed record Request(string? Color, string? TipoLinea, int? Grosor, int? TransparenciaPct, bool? Plot = null);
 
         /// <summary>Un campo que cambiaría: valores antes y después formateados.</summary>
         public sealed record Change(string Campo, string Antes, string Despues);
@@ -80,6 +80,11 @@ namespace MCPAutoCAD.GeometryCore.Draw
             if (pedido.TransparenciaPct is int t && t != actual.TransparenciaPct)
             {
                 cambios.Add(new Change("transparencia", actual.TransparenciaPct.ToString(CultureInfo.InvariantCulture), t.ToString(CultureInfo.InvariantCulture)));
+            }
+
+            if (pedido.Plot is bool pl && pl != actual.Plot)
+            {
+                cambios.Add(new Change("imprimir", actual.Plot ? "true" : "false", pl ? "true" : "false"));
             }
 
             return cambios;

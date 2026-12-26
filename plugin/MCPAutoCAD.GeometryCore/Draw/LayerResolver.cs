@@ -95,6 +95,41 @@ namespace MCPAutoCAD.GeometryCore.Draw
             return new LayerPlan(trimmed, LayerPlan.OrigenNombre, SpecFor(trimmed, reglas), null);
         }
 
+        /// <summary>
+        /// Sobrecarga que prioriza una capa EXISTENTE en el dibujo con el nombre literal pedido (Fallo 81):
+        /// si <paramref name="capa"/> no es null y <paramref name="existeEnDibujo"/> devuelve true, se usa tal cual
+        /// (<see cref="LayerPlan.OrigenNombre"/>) sin traducirla por un concepto de <c>capas_preferidas</c>.
+        /// </summary>
+        public static LayerPlan Resolve(
+            string? capa, string? conceptoPorDefecto, LpsLayerRules reglas, Func<string, bool> existeEnDibujo)
+        {
+            if (reglas == null)
+            {
+                throw new ArgumentNullException(nameof(reglas));
+            }
+
+            if (existeEnDibujo == null)
+            {
+                throw new ArgumentNullException(nameof(existeEnDibujo));
+            }
+
+            if (capa != null)
+            {
+                string trimmed = capa.Trim();
+                if (trimmed.Length == 0)
+                {
+                    throw new ArgumentException(InvalidName);
+                }
+
+                if (existeEnDibujo(trimmed))
+                {
+                    return new LayerPlan(trimmed, LayerPlan.OrigenNombre, SpecFor(trimmed, reglas), null);
+                }
+            }
+
+            return Resolve(capa, conceptoPorDefecto, reglas);
+        }
+
         /// <summary>Propiedades de creación para un nombre: capas_permitidas, capas_mcp, respaldo MCP-* o null.</summary>
         public static LayerSpec? SpecFor(string nombre, LpsLayerRules reglas)
         {

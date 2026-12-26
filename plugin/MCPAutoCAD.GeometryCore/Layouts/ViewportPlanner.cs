@@ -1,13 +1,23 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using MCPAutoCAD.GeometryCore.Audit;
+using MCPAutoCAD.GeometryCore.Draw;
 
 namespace MCPAutoCAD.GeometryCore.Layouts
 {
-    /// <summary>Geometría de un viewport en planta sin giro: tamaño y centro en papel, centro en modelo y CustomScale.</summary>
+    /// <summary>Geometría de un viewport en planta (con giro opcional en grados): tamaño y centro en papel, centro en modelo y CustomScale.</summary>
     public sealed class ViewportGeometry
     {
-        public ViewportGeometry(double customScale, double width, double height, double paperX, double paperY, double modelX, double modelY)
+        public ViewportGeometry(
+            double customScale,
+            double width,
+            double height,
+            double paperX,
+            double paperY,
+            double modelX,
+            double modelY,
+            double twistDegrees = 0)
         {
             CustomScale = customScale;
             Width = width;
@@ -16,6 +26,7 @@ namespace MCPAutoCAD.GeometryCore.Layouts
             PaperY = paperY;
             ModelX = modelX;
             ModelY = modelY;
+            TwistDegrees = Angles.Normalize360(twistDegrees);
         }
 
         /// <summary>Unidades de papel por unidad de modelo.</summary>
@@ -33,16 +44,19 @@ namespace MCPAutoCAD.GeometryCore.Layouts
 
         public double ModelY { get; }
 
+        /// <summary>Giro de vista del viewport (DVIEW/TWIST) en grados antihorarios [0, 360).</summary>
+        public double TwistDegrees { get; }
+
         /// <summary>Caja del viewport en el papel.</summary>
         public BBox2 PaperBox => BBox2.FromCorners(PaperX - Width / 2, PaperY - Height / 2, PaperX + Width / 2, PaperY + Height / 2);
 
-        /// <summary>Ventana de modelo que muestra (Width/CustomScale × Height/CustomScale alrededor del centro de modelo).</summary>
+        /// <summary>Ventana de modelo WCS que muestra (envolvente si hay giro).</summary>
         public BBox2 ModelWindow
         {
             get
             {
-                double hw = Width / CustomScale / 2, hh = Height / CustomScale / 2;
-                return BBox2.FromCorners(ModelX - hw, ModelY - hh, ModelX + hw, ModelY + hh);
+                double rad = Angles.ToRadians(TwistDegrees);
+                return ViewportWindow.FromViewport(ModelX, ModelY, Height / CustomScale, Width, Height, rad);
             }
         }
     }
@@ -119,18 +133,18 @@ namespace MCPAutoCAD.GeometryCore.Layouts
 
         /// <summary>
         /// Viewport que muestra <paramref name="window"/> a escala 1:<paramref name="denominator"/>, centrado en el papel en
-        /// (<paramref name="paperX"/>, <paramref name="paperY"/>). Lanza ArgumentException si la ventana tiene ancho o alto 0
-        /// o el viewport resultante queda fuera de [<see cref="MinPaperSize"/>, <see cref="MaxPaperSize"/>].
+        /// (<paramref name="paperX"/>, <paramref name="paperY"/>), con giro opcional en grados (Fallo 80). Lanza ArgumentException
+        /// si la ventana tiene ancho o alto 0 o el viewport resultante queda fuera de [<see cref="MinPaperSize"/>, <see cref="MaxPaperSize"/>].
         /// </summary>
         public static ViewportGeometry FromWindow(
-            BBox2 window, double denominator, double paperMmPerSpaceUnit, double modelMetersPerUnit, double paperX, double paperY)
+            BBox2 window, double denominator, double paperMmPerSpaceUnit, double modelMetersPerUnit, double paperX, double paperY, double twistDegrees = 0)
         {
             double cs = CheckedScale(denominator, paperMmPerSpaceUnit, modelMetersPerUnit);
-            return FromWindowWithScale(window, cs, paperX, paperY);
+            return FromWindowWithScale(window, cs, paperX, paperY, twistDegrees);
         }
 
         /// <summary>Como <see cref="FromWindow"/> con el CustomScale ya conocido.</summary>
-        public static ViewportGeometry FromWindowWithScale(BBox2 window, double customScale, double paperX, double paperY)
+        public static ViewportGeometry FromWindowWithScale(BBox2 window, double customScale, double paperX, double paperY, double twistDegrees = 0)
         {
             if (!(customScale > 0) || !double.IsFinite(customScale))
             {
@@ -142,11 +156,20 @@ namespace MCPAutoCAD.GeometryCore.Layouts
                 throw new ArgumentException("ventana_modelo: debe tener ancho y alto mayores que 0");
             }
 
+            if (!double.IsFinite(twistDegrees))
+            {
+                throw new ArgumentException("giro: debe ser un ángulo finito en grados");
+            }
+
             CheckPaperPoint(paperX, paperY);
-            double w = window.Width * customScale;
-            double h = window.Height * customScale;
+            double twist = Angles.Normalize360(twistDegrees);
+            double rad = Angles.ToRadians(twist);
+            double c = Math.Abs(Math.Cos(rad));
+            double s = Math.Abs(Math.Sin(rad));
+            double w = (c * window.Width + s * window.Height) * customScale;
+            double h = (s * window.Width + c * window.Height) * customScale;
             CheckSize(w, h);
-            return new ViewportGeometry(customScale, w, h, paperX, paperY, (window.Xmin + window.Xmax) / 2, (window.Ymin + window.Ymax) / 2);
+            return new ViewportGeometry(customScale, w, h, paperX, paperY, (window.Xmin + window.Xmax) / 2, (window.Ymin + window.Ymax) / 2, twist);
         }
 
         /// <summary>
@@ -154,11 +177,16 @@ namespace MCPAutoCAD.GeometryCore.Layouts
         /// modelo crece o encoge alrededor de ese centro).
         /// </summary>
         public static ViewportGeometry Rescale(
-            double width, double height, double paperX, double paperY, double modelX, double modelY, double customScale)
+            double width, double height, double paperX, double paperY, double modelX, double modelY, double customScale, double twistDegrees = 0)
         {
             if (!(customScale > 0) || !double.IsFinite(customScale))
             {
                 throw new ArgumentException("escala: factor de escala no válido");
+            }
+
+            if (!double.IsFinite(twistDegrees))
+            {
+                throw new ArgumentException("giro: debe ser un ángulo finito en grados");
             }
 
             CheckPaperPoint(paperX, paperY);
@@ -168,7 +196,60 @@ namespace MCPAutoCAD.GeometryCore.Layouts
                 throw new ArgumentException("el centro de modelo del viewport no es finito");
             }
 
-            return new ViewportGeometry(customScale, width, height, paperX, paperY, modelX, modelY);
+            return new ViewportGeometry(customScale, width, height, paperX, paperY, modelX, modelY, twistDegrees);
+        }
+
+        /// <summary>
+        /// Centro visible en WCS de un viewport en planta a partir de ViewTarget, ViewCenter (DCS) y TwistAngle (rad).
+        /// </summary>
+        public static (double x, double y) ViewportCenterWcs(
+            double targetX, double targetY, double viewCenterX, double viewCenterY, double twistRad)
+        {
+            double c = Math.Cos(twistRad);
+            double s = Math.Sin(twistRad);
+            return (targetX + viewCenterX * c + viewCenterY * s, targetY - viewCenterX * s + viewCenterY * c);
+        }
+
+        /// <summary>
+        /// Límites efectivos del papel de un layout (Fallo 78): si los límites almacenados (<c>Layout.Limits</c>) quedaron
+        /// obsoletos (p. ej. el defecto [[0,0],[12,9]] en pulgadas o discrepan > 20 % respecto a la configuración de página),
+        /// devuelve el rectángulo calculado del papel configurado en unidades del espacio papel.
+        /// </summary>
+        public static BBox2? EffectivePaperLimits(
+            BBox2? storedLimits,
+            double plotPaperWidthMm,
+            double plotPaperHeightMm,
+            bool rotated90Or270,
+            double? paperMmPerSpaceUnit)
+        {
+            BBox2? paperBox = null;
+            double wMm = rotated90Or270 ? plotPaperHeightMm : plotPaperWidthMm;
+            double hMm = rotated90Or270 ? plotPaperWidthMm : plotPaperHeightMm;
+            if (wMm > 0 && hMm > 0 && double.IsFinite(wMm) && double.IsFinite(hMm)
+                && paperMmPerSpaceUnit is double pmm && pmm > 0 && double.IsFinite(pmm))
+            {
+                paperBox = BBox2.FromCorners(0, 0, wMm / pmm, hMm / pmm);
+            }
+
+            if (storedLimits == null)
+            {
+                return paperBox;
+            }
+
+            if (paperBox == null)
+            {
+                return storedLimits;
+            }
+
+            BBox2 s = storedLimits.Value;
+            BBox2 p = paperBox.Value;
+            bool isDefaultInches = Math.Abs(s.Xmin) < 1e-6 && Math.Abs(s.Ymin) < 1e-6
+                && Math.Abs(s.Width - 12.0) < 0.05 && Math.Abs(s.Height - 9.0) < 0.05;
+            bool disagreesSize = Math.Abs(s.Width - p.Width) > p.Width * 0.20
+                || Math.Abs(s.Height - p.Height) > p.Height * 0.20;
+            return (isDefaultInches || (Math.Abs(s.Xmin) < 1e-6 && Math.Abs(s.Ymin) < 1e-6 && disagreesSize))
+                ? p
+                : s;
         }
 
         /// <summary>CustomScale de 1:N con comprobaciones (ArgumentException si no es finito o no es positivo).</summary>

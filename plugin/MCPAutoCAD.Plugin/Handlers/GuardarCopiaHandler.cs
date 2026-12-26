@@ -21,9 +21,11 @@ namespace MCPAutoCAD.Plugin.Handlers
     /// Flujo: (1) validación de forma de la ruta (<see cref="ExportRules.ValidatePath"/> sin carpetas) en el hilo del pipe;
     /// (2) en Execute, carpetas de lps.json (<see cref="InsertarExportHandler.ReadAllowedFolders"/>, la misma regla que
     /// insertar_export) y comprobación de carpeta, de que la ruta no es la de un documento abierto y de si ya existe;
-    /// (3) <c>Database.Wblock()</c> clona el dibujo ENTERO desde memoria (incluye los cambios sin guardar) y solo el CLON se
-    /// guarda con <c>SaveAs(ruta, DwgVersion.Current)</c>, que no cambia el Database del documento: su nombre, Filename,
-    /// estado de modificado y el documento siguen igual. Nunca se llama SaveAs sobre el Database vivo.
+    /// (3) En copia completa (sin solo_seleccion), <c>db.SaveAs(ruta, false, DwgVersion.Current, db.SecurityParameters)</c>
+    /// con <c>bakAndRename = false</c> y <c>WorkingDatabase = db</c> escribe una copia exacta desde memoria (incluidos los
+    /// cambios sin guardar, coordenadas originales aunque INSBASE != 0,0, handles, layouts y definiciones no usadas) sin
+    /// cambiar el nombre, Filename ni estado de modificado del documento vivo (Fallo 79). Con solo_seleccion: true se usa
+    /// <c>Database.Wblock(seleccion, Point3d.Origin)</c>.
     /// Sin <see cref="UndoGroup"/>: no hay escritura en el dibujo. Escritura en disco → escritura: true (no idempotente).
     /// </summary>
     internal sealed class GuardarCopiaHandler : IToolHandler
@@ -31,12 +33,13 @@ namespace MCPAutoCAD.Plugin.Handlers
         private static readonly string[] Allowed = { "ruta_destino", "sobrescribir", "solo_seleccion" };
 
         private const string WblockWarning =
-            "La copia se hace con Database.Wblock(), que no garantiza conservar las definiciones no usadas (capas, estilos, tipos de línea): compare la copia con el original si las necesita.";
+            "La copia parcial (solo_seleccion) se hace con Database.Wblock(), que no garantiza conservar las definiciones no usadas (capas, estilos, tipos de línea): compare la copia con el original si las necesita.";
 
         public string Name => "guardar_copia";
 
         public string Description =>
-            "ESCRIBE un .dwg en disco con una COPIA del documento activo, incluidos sus cambios sin guardar; el dibujo abierto no cambia de nombre, de ruta ni de estado de modificado (solo se guarda el clon). " +
+            "ESCRIBE un .dwg en disco con una COPIA del documento activo, incluidos sus cambios sin guardar; el dibujo abierto no cambia de nombre, de ruta ni de estado de modificado. " +
+            "La copia completa conserva coordenadas (incluso si INSBASE no es 0,0), handles, layouts y definiciones no usadas (SaveAs sin renombrar). " +
             "Rechaza la ruta de un documento abierto, una ruta existente (salvo sobrescribir: true), carpetas fuera de carpetas_export_permitidas y dentro de carpetas_solo_lectura de lps.json. Con solo_seleccion: true guarda solo lo seleccionado ahora en AutoCAD (como WBLOCK de la selección; el dibujo abierto tampoco cambia). No crea paso de deshacer.";
 
         public bool RequiresDocument => true;
@@ -173,7 +176,7 @@ namespace MCPAutoCAD.Plugin.Handlers
                 seleccion = ReadSelection(doc, warnings);
             }
 
-            // Paso 5: la copia. Ni el Database vivo ni el documento se guardan; solo el clon.
+            // Paso 5: la copia. Ni el nombre, Filename ni estado de modificado del documento vivo cambian.
             int dibujo;
             int copia;
             using (doc.LockDocument())
@@ -181,10 +184,39 @@ namespace MCPAutoCAD.Plugin.Handlers
                 dibujo = CountModelSpace(db);
                 try
                 {
-                    using (Database clone = seleccion == null ? db.Wblock() : db.Wblock(seleccion, Point3d.Origin))
+                    if (seleccion == null)
                     {
-                        copia = CountModelSpace(clone);
-                        clone.SaveAs(full, DwgVersion.Current);
+                        // Fallo 79: Database.Wblock() traslada coordenadas según INSBASE y reasigna handles.
+                        // SaveAs con bakAndRename=false serializa el Database tal cual sin renombrar el documento vivo.
+                        Database? prevWorking = HostApplicationServices.WorkingDatabase;
+                        HostApplicationServices.WorkingDatabase = db;
+                        try
+                        {
+                            db.SaveAs(full, false, DwgVersion.Current, db.SecurityParameters);
+                        }
+                        finally
+                        {
+                            if (prevWorking != null)
+                            {
+                                HostApplicationServices.WorkingDatabase = prevWorking;
+                            }
+                        }
+
+                        copia = dibujo;
+                        if (db.Insbase != Point3d.Origin)
+                        {
+                            PluginLog.Info(
+                                "guardar_copia: '" + full + "' escrito preservando coordenadas originales (INSBASE="
+                                + db.Insbase.ToString() + ").");
+                        }
+                    }
+                    else
+                    {
+                        using (Database clone = db.Wblock(seleccion, Point3d.Origin))
+                        {
+                            copia = CountModelSpace(clone);
+                            clone.SaveAs(full, DwgVersion.Current);
+                        }
                     }
                 }
                 catch (Exception ex) when (ex is AcRuntimeException || ex is IOException || ex is UnauthorizedAccessException)
@@ -210,13 +242,14 @@ namespace MCPAutoCAD.Plugin.Handlers
                 {
                     warnings.Add("La copia tiene " + copia + " entidades en el modelo y la selección " + nSeleccion + ": revise la copia antes de usarla.");
                 }
+
+                warnings.Add(WblockWarning);
             }
             else if (copia != dibujo)
             {
                 warnings.Add("La copia tiene " + copia + " entidades en el modelo y el dibujo abierto " + dibujo + ": revise la copia antes de usarla.");
             }
 
-            warnings.Add(WblockWarning);
             PluginLog.Info("guardar_copia: '" + full + "' escrito, " + size + " bytes, " + copia + " entidades en el modelo.");
 
             return new Dictionary<string, object?>(StringComparer.Ordinal)

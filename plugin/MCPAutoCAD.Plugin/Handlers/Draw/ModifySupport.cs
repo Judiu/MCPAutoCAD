@@ -206,7 +206,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             var boxes = new List<BBox2>(c.Handles.Count);
             using (Transaction tr = db.TransactionManager.StartOpenCloseTransaction())
             {
-                HandleGuard.Resolved first = HandleGuard.Resolve(db, tr, c.Handles, c.Confirmar, warnings, c.PermitirOrigenBloqueado);
+                HandleGuard.Resolved first = HandleGuard.Resolve(
+                    db, tr, c.Handles, c.Confirmar, warnings, c.PermitirOrigenBloqueado,
+                    permitirViewportsFlotantes: op == Operation.Erase);
                 espacio = first.Espacio;
                 AvisoOrigenBloqueado(tr, first, c, warnings);
                 if (boxTransform != null)
@@ -249,7 +251,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
                 // Segunda resolución: sus advertencias ya se dieron en la pasada de lectura (lista desechable).
-                HandleGuard.Resolved res = HandleGuard.Resolve(db, tr, c.Handles, c.Confirmar, new List<string>(), c.PermitirOrigenBloqueado);
+                HandleGuard.Resolved res = HandleGuard.Resolve(
+                    db, tr, c.Handles, c.Confirmar, new List<string>(), c.PermitirOrigenBloqueado,
+                    permitirViewportsFlotantes: op == Operation.Erase);
 
                 var handles = new List<string>(res.Items.Count);
                 List<string>? origen = null;

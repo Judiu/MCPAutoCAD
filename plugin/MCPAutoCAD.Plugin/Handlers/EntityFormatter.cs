@@ -185,6 +185,14 @@ namespace MCPAutoCAD.Plugin.Handlers
 
                     break;
 
+                case "ATTDEF":
+                    if (e is AttributeDefinition attdef)
+                    {
+                        AddAttributeDef(d, attdef, full);
+                    }
+
+                    break;
+
                 case "ELLIPSE":
                 case "SPLINE":
                     if (full && e is Curve curve)
@@ -787,6 +795,38 @@ namespace MCPAutoCAD.Plugin.Handlers
 
             d["insert_handle"] = insertHandle;
             d["bloque"] = block;
+        }
+
+        private static void AddAttributeDef(Dictionary<string, object?> d, AttributeDefinition attdef, bool full)
+        {
+            bool isMultiline = Try<bool?>(() => attdef.IsMTextAttributeDefinition) ?? false;
+            d["etiqueta"] = Try(() => attdef.Tag);
+            d["mensaje"] = Try(() => attdef.Prompt);
+            d["valor"] = Try(() =>
+                isMultiline && attdef.MTextAttributeDefinition != null
+                    ? attdef.MTextAttributeDefinition.Text
+                    : attdef.TextString);
+            d["altura"] = Num(() => attdef.Height);
+            d["posicion"] = Try(() => AcadUtil.PointOrNull(attdef.Position));
+            d["rotacion"] = Num(() => AcadUtil.ToDegrees(attdef.Rotation));
+            d["multilinea"] = isMultiline;
+            if (full)
+            {
+                d["estilo"] = Try(() => attdef.TextStyleName);
+                d["justificacion"] = Try(() => attdef.Justify.ToString());
+                d["punto_alineacion"] = Try(() => AcadUtil.PointOrNull(attdef.AlignmentPoint));
+                if (isMultiline)
+                {
+                    d["ancho"] = Num(() => attdef.MTextAttributeDefinition?.Width ?? 0.0);
+                    d["contenido_formato"] = Try(() => attdef.MTextAttributeDefinition?.Contents);
+                }
+
+                d["invisible"] = Try<bool?>(() => attdef.Invisible) ?? false;
+                d["constante"] = Try<bool?>(() => attdef.Constant) ?? false;
+                d["verificar"] = Try<bool?>(() => attdef.Verifiable) ?? false;
+                d["preestablecido"] = Try<bool?>(() => attdef.Preset) ?? false;
+                d["posicion_bloqueada"] = Try<bool?>(() => attdef.LockPositionInBlock) ?? false;
+            }
         }
 
         /// <summary>Propiedades generales de §5B.2 (propietario, color, tipo de línea, grosor, transparencia...).</summary>

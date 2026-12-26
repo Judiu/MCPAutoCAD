@@ -23,14 +23,14 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
     internal sealed class CrearLayoutHandler : IToolHandler
     {
         private const int MaxListed = 40;
-        private static readonly string[] Allowed = { "nombre", "plantilla", "layout_plantilla", "confirmar", "preview" };
+        private static readonly string[] Allowed = { "nombre", "plantilla", "layout_plantilla", "copiar_viewports", "confirmar", "preview" };
 
         public string Name => "crear_layout";
 
         public string Description =>
             "Crea un layout de papel nuevo al final de las pestañas: vacío (configuración de página por defecto del dibujo) o " +
             "importado de un layout de otro archivo .dwg/.dwt ('plantilla' + 'layout_plantilla'), con su configuración de página y " +
-            "lo que tenga en el papel (rótulo, textos; sin sus viewports). Queda inicializado para crear_viewport, sin cambiar la " +
+            "lo que tenga en el papel (rótulo, textos; viewports opcionales con copiar_viewports: true). Queda inicializado para crear_viewport, sin cambiar la " +
             "pestaña activa. Sin confirmar: true solo previsualiza; con confirmar: true lo crea en un paso de deshacer.";
 
         public bool RequiresDocument => true;
@@ -47,6 +47,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
     ""nombre"": " + LayoutWrite.SchemaNuevoNombre + @",
     ""plantilla"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 1000, ""description"": ""Ruta absoluta (unidad o UNC) de un .dwg o .dwt del que importar el layout, sin '..' ni comodines. Solo se lee. Si lps.json define carpetas_export_permitidas, debe estar dentro de una."" },
     ""layout_plantilla"": { ""type"": ""string"", ""minLength"": 1, ""maxLength"": 255, ""description"": ""Layout de la plantilla a importar (sin distinguir mayúsculas). Obligatorio si la plantilla tiene más de un layout de papel."" },
+    ""copiar_viewports"": { ""type"": ""boolean"", ""default"": false, ""description"": ""true = copiar también los viewports flotantes de dibujo de la plantilla (por defecto se omiten)."" },
     ""confirmar"": " + CleanWrite.SchemaConfirmar + @",
     ""preview"": " + CleanWrite.SchemaPreview + @"
   },
@@ -63,7 +64,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
     ""orden"": { ""type"": ""integer"" },
     ""plantilla"": { ""type"": [""string"", ""null""] },
     ""layout_plantilla"": { ""type"": [""string"", ""null""] },
-    ""entidades_copiadas"": { ""type"": ""integer"", ""description"": ""Entidades del papel de la plantilla que se copiarán (previsualización) o que se copiaron (sin viewports)."" },
+    ""entidades_copiadas"": { ""type"": ""integer"", ""description"": ""Entidades del papel de la plantilla que se copiarán (previsualización) o que se copiaron (incluye viewports si copiar_viewports: true)."" },
+    ""viewports_copiados"": { ""type"": ""integer"" },
     ""viewports_omitidos"": { ""type"": ""integer"" },
     ""inicializado"": { ""type"": [""boolean"", ""null""], ""description"": ""true si el layout quedó con su viewport de papel (null en previsualización)."" },
     ""pagina"": { ""type"": [""object"", ""null""], ""description"": ""impresora, papel, tamano_papel_mm, estilo_impresion, rotacion, escala_impresion, unidades_papel, centrado: de la plantilla en previsualización, del layout creado al escribir; null si es vacío y en previsualización."" }
@@ -76,6 +78,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
             public string Nombre = "";
             public string? Plantilla;
             public string? LayoutPlantilla;
+            public bool CopiarViewports;
             public CleanWrite.Common Common = new CleanWrite.Common(false, null);
         }
 
@@ -89,11 +92,17 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
                 Nombre = LayoutWrite.ReadNewName(p, "nombre"),
                 Plantilla = ParamReader.OptionalString(p, "plantilla", 1, 1000),
                 LayoutPlantilla = ParamReader.OptionalString(p, "layout_plantilla", 1, 255),
+                CopiarViewports = ParamReader.OptionalBool(p, "copiar_viewports") ?? false,
                 Common = CleanWrite.ReadCommon(p),
             };
             if (r.LayoutPlantilla != null && r.Plantilla == null)
             {
                 throw ToolException.InvalidParams("layout_plantilla: solo aplica con plantilla");
+            }
+
+            if (r.CopiarViewports && r.Plantilla == null)
+            {
+                throw ToolException.InvalidParams("copiar_viewports: solo aplica con plantilla");
             }
 
             if (r.Plantilla != null)
@@ -114,6 +123,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
             public string Layout = "";
             public ObjectId LayoutId;
             public List<ObjectId> Entities = new List<ObjectId>();
+            public int ViewportsCopiados;
             public int ViewportsOmitidos;
             public int Xrefs;
             public Dictionary<string, object?>? Pagina;
@@ -139,7 +149,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
             }
         }
 
-        private static Source ReadSource(Database side, string? layoutName)
+        private static Source ReadSource(Database side, string? layoutName, bool copiarViewports)
         {
             var src = new Source();
             using (Transaction tr = side.TransactionManager.StartOpenCloseTransaction())
@@ -198,7 +208,16 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
 
                     if (id.ObjectClass.DxfName == "VIEWPORT")
                     {
-                        src.ViewportsOmitidos++;
+                        if (copiarViewports)
+                        {
+                            src.ViewportsCopiados++;
+                            src.Entities.Add(id);
+                        }
+                        else
+                        {
+                            src.ViewportsOmitidos++;
+                        }
+
                         continue;
                     }
 
@@ -248,6 +267,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
                 r["plantilla"] = p.Plantilla;
                 r["layout_plantilla"] = src?.Layout;
                 r["entidades_copiadas"] = src?.Entities.Count ?? 0;
+                r["viewports_copiados"] = src?.ViewportsCopiados ?? 0;
                 r["viewports_omitidos"] = src?.ViewportsOmitidos ?? 0;
                 r["inicializado"] = inicializado;
                 r["pagina"] = pagina;
@@ -274,7 +294,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
                 CheckPath(p.Plantilla, warnings);
                 using (Database side = ReadTemplate(p.Plantilla))
                 {
-                    srcPre = ReadSource(side, p.LayoutPlantilla);
+                    srcPre = ReadSource(side, p.LayoutPlantilla, p.CopiarViewports);
                 }
 
                 if (srcPre.Xrefs > 0)
@@ -282,9 +302,13 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
                     warnings.Add("El papel de la plantilla tiene " + srcPre.Xrefs + " referencia(s) externa(s) (xref); se copian con su ruta original, que puede no existir en este PC.");
                 }
 
-                if (srcPre.ViewportsOmitidos > 0)
+                if (srcPre.ViewportsCopiados > 0)
                 {
-                    warnings.Add("La plantilla tiene " + srcPre.ViewportsOmitidos + " viewport(s) de dibujo en '" + srcPre.Layout + "'; no se copian (cree los suyos con crear_viewport).");
+                    warnings.Add("Se copiarán " + srcPre.ViewportsCopiados + " viewport(s) de dibujo de '" + srcPre.Layout + "': heredan la vista y escala de la plantilla (listar_layouts mostrará encendido: null hasta activar su pestaña).");
+                }
+                else if (srcPre.ViewportsOmitidos > 0)
+                {
+                    warnings.Add("La plantilla tiene " + srcPre.ViewportsOmitidos + " viewport(s) de dibujo en '" + srcPre.Layout + "'; no se copian (use copiar_viewports: true o cree los suyos con crear_viewport).");
                 }
             }
 
@@ -310,7 +334,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
                 Database? side = p.Plantilla == null ? null : ReadTemplate(p.Plantilla);
                 try
                 {
-                    Source? src = side == null ? null : ReadSource(side, p.LayoutPlantilla);
+                    Source? src = side == null ? null : ReadSource(side, p.LayoutPlantilla, p.CopiarViewports);
 
                     // LayoutManager abre el Layout por su cuenta: sin Transaction abierta (como renombrar/borrar/copiar).
                     ObjectId newId = LayoutManager.Current.CreateLayout(p.Nombre);
@@ -375,6 +399,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
             Func<CleanWrite.Mode, string?, int, Source?, bool?, Dictionary<string, object?>?, Dictionary<string, object?>> build)
         {
             int clonadas = 0;
+            bool cloneViewports = side != null && src != null && src.ViewportsCopiados > 0;
             using (Transaction tr = wdb.TransactionManager.StartTransaction())
             {
                 var layout = (Layout)tr.GetObject(newId, OpenMode.ForWrite);
@@ -392,7 +417,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
                         layout.CopyFrom(ps);
                     }
 
-                    if (src.Entities.Count > 0)
+                    LayoutWrite.SyncPaperLimits(wdb, layout);
+
+                    if (!cloneViewports && src.Entities.Count > 0)
                     {
                         var map = new IdMapping();
                         side.WblockCloneObjects(new ObjectIdCollection(src.Entities.ToArray()), layout.BlockTableRecordId, map, DuplicateRecordCloning.Ignore, false);
@@ -436,16 +463,57 @@ namespace MCPAutoCAD.Plugin.Handlers.Layouts
                 }
             }
 
+            // Fallo 80: si se copian viewports de plantilla, clonar DESPUÉS de Initialize() para que el viewport raíz #1 exista
+            // primero; quitar además cualquier viewport flotante automático creado por LAYOUTCREATEVIEWPORT.
+            if (cloneViewports && side != null && src != null)
+            {
+                using (Transaction tr = wdb.TransactionManager.StartTransaction())
+                {
+                    var layout = (Layout)tr.GetObject(newId, OpenMode.ForRead);
+                    var btr = (BlockTableRecord)tr.GetObject(layout.BlockTableRecordId, OpenMode.ForRead);
+                    ObjectId paperId = Audit.LayoutViewports.PaperViewportId(tr, btr);
+                    var autoVps = new List<ObjectId>();
+                    foreach (ObjectId id in btr)
+                    {
+                        if (!id.IsNull && !id.IsErased && !before.Contains(id) && id != paperId && id.ObjectClass.DxfName == "VIEWPORT")
+                        {
+                            autoVps.Add(id);
+                        }
+                    }
+
+                    foreach (ObjectId autoId in autoVps)
+                    {
+                        var autoVp = (Entity)tr.GetObject(autoId, OpenMode.ForWrite);
+                        autoVp.Erase();
+                    }
+
+                    var map = new IdMapping();
+                    side.WblockCloneObjects(new ObjectIdCollection(src.Entities.ToArray()), layout.BlockTableRecordId, map, DuplicateRecordCloning.Ignore, false);
+                    foreach (IdPair pair in map)
+                    {
+                        if (pair.IsCloned && pair.IsPrimary)
+                        {
+                            clonadas++;
+                        }
+                    }
+
+                    tr.Commit();
+                }
+            }
+
             using (Transaction tr = wdb.TransactionManager.StartOpenCloseTransaction())
             {
                 var layout = (Layout)tr.GetObject(newId, OpenMode.ForRead);
                 var btr = (BlockTableRecord)tr.GetObject(layout.BlockTableRecordId, OpenMode.ForRead);
                 int nuevosVp = 0;
-                foreach (ObjectId id in btr)
+                if (!cloneViewports)
                 {
-                    if (!id.IsErased && !before.Contains(id) && id.ObjectClass.DxfName == "VIEWPORT")
+                    foreach (ObjectId id in btr)
                     {
-                        nuevosVp++;
+                        if (!id.IsErased && !before.Contains(id) && id.ObjectClass.DxfName == "VIEWPORT")
+                        {
+                            nuevosVp++;
+                        }
                     }
                 }
 

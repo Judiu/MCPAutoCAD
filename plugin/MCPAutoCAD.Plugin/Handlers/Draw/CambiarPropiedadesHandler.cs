@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.Colors;
@@ -648,6 +650,15 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             }
         }
 
+        /// <summary>Información detallada del intento de carga de un tipo de línea (Fallo 77).</summary>
+        internal sealed class LinetypeLoadInfo
+        {
+            public string? Archivo { get; set; }
+            public string? RutaResuelta { get; set; }
+            public string? AliasOrigen { get; set; }
+            public List<(string Archivo, string? Ruta, List<string> Nombres)> ArchivosConsultados { get; } = new List<(string, string?, List<string>)>();
+        }
+
         /// <summary>
         /// Intenta garantizar que <paramref name="name"/> esté cargado en <paramref name="db"/>. Si falta, intenta cargarlo
         /// desde <paramref name="archivo"/> (o desde el fichero estándar según MEASUREMENT y su alternativo) FUERA de cualquier
@@ -656,7 +667,19 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         /// </summary>
         internal static bool TryEnsureLinetypeLoaded(Database db, string name, string? archivo, out string? loadedFrom)
         {
-            loadedFrom = null;
+            bool ok = TryEnsureLinetypeLoaded(db, name, archivo, out LinetypeLoadInfo info);
+            loadedFrom = info.Archivo;
+            return ok;
+        }
+
+        /// <summary>
+        /// Sobrecarga detallada (Fallo 77): resuelve la ruta real con <c>FindFile</c>, lee el <c>.lin</c> en UTF-8 o Latin-1,
+        /// aplica alias estándar EN ↔ ES mediante un <c>.lin</c> temporal si el archivo está localizado, y expone los archivos
+        /// y nombres consultados para diagnóstico.
+        /// </summary>
+        internal static bool TryEnsureLinetypeLoaded(Database db, string name, string? archivo, out LinetypeLoadInfo info)
+        {
+            info = new LinetypeLoadInfo();
             if (string.IsNullOrWhiteSpace(name)
                 || string.Equals(name, "Continuous", StringComparison.OrdinalIgnoreCase)
                 || !FindLinetype(db, name).IsNull)
@@ -681,23 +704,129 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             string[] files = EntityPropertyRules.LinetypeFilesToTry(AcadUtil.Measurement(db), archivo);
             foreach (string file in files)
             {
+                string resolvedPath = file;
+                string? foundPath = null;
                 try
                 {
-                    db.LoadLineTypeFile(name, file);
+                    string p = HostApplicationServices.Current.FindFile(file, db, FindFileHint.Default);
+                    if (!string.IsNullOrWhiteSpace(p))
+                    {
+                        foundPath = p;
+                        resolvedPath = p;
+                    }
                 }
                 catch (Exception)
                 {
-                    // No está en ese .lin o ruta no encontrada: probar el alternativo si no se fijó archivo.
+                    // FindFile no lo encontró en rutas de soporte: intentar con el nombre corto.
+                }
+
+                try
+                {
+                    db.LoadLineTypeFile(name, resolvedPath);
+                }
+                catch (Exception)
+                {
+                    // No está en ese .lin con ese nombre literal o requiere alias localizado.
                 }
 
                 if (!FindLinetype(db, name).IsNull)
                 {
-                    loadedFrom = file;
+                    info.Archivo = file;
+                    info.RutaResuelta = foundPath ?? (File.Exists(resolvedPath) ? resolvedPath : null);
+                    return true;
+                }
+
+                string? readablePath = foundPath ?? (File.Exists(resolvedPath) ? resolvedPath : null);
+                if (readablePath == null || !File.Exists(readablePath))
+                {
+                    info.ArchivosConsultados.Add((file, null, new List<string>()));
+                    continue;
+                }
+
+                List<EntityPropertyRules.LinEntry> entries;
+                try
+                {
+                    string content = ReadLinText(readablePath);
+                    entries = EntityPropertyRules.ParseLinFile(content);
+                }
+                catch (Exception)
+                {
+                    info.ArchivosConsultados.Add((file, readablePath, new List<string>()));
+                    continue;
+                }
+
+                info.ArchivosConsultados.Add((file, readablePath, entries.Select(e => e.Name).ToList()));
+                EntityPropertyRules.LinEntry? match = EntityPropertyRules.FindInLinEntries(entries, name, out bool viaAlias);
+                if (match == null)
+                {
+                    continue;
+                }
+
+                string tempLin = Path.Combine(Path.GetTempPath(), "mcp_lt_" + Guid.NewGuid().ToString("N") + ".lin");
+                try
+                {
+                    string linContent = EntityPropertyRules.BuildAliasedLinContent(name, match);
+                    Encoding enc = IsAscii(linContent) ? new UTF8Encoding(false) : Encoding.Latin1;
+                    File.WriteAllText(tempLin, linContent, enc);
+                    db.LoadLineTypeFile(name, tempLin);
+                }
+                catch (Exception)
+                {
+                    // Si tampoco cargó desde el temporal, continuar con el siguiente archivo.
+                }
+                finally
+                {
+                    try
+                    {
+                        if (File.Exists(tempLin))
+                        {
+                            File.Delete(tempLin);
+                        }
+                    }
+                    catch (IOException)
+                    {
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                    }
+                }
+
+                if (!FindLinetype(db, name).IsNull)
+                {
+                    info.Archivo = file;
+                    info.RutaResuelta = readablePath;
+                    info.AliasOrigen = viaAlias ? match.Name : null;
                     return true;
                 }
             }
 
             return false;
+        }
+
+        private static string ReadLinText(string path)
+        {
+            byte[] bytes = File.ReadAllBytes(path);
+            try
+            {
+                return new UTF8Encoding(false, true).GetString(bytes);
+            }
+            catch (DecoderFallbackException)
+            {
+                return Encoding.Latin1.GetString(bytes);
+            }
+        }
+
+        private static bool IsAscii(string text)
+        {
+            foreach (char c in text)
+            {
+                if (c > 127)
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         /// <summary>
