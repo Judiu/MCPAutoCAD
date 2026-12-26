@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.ExceptionServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.EditorInput;
@@ -71,10 +72,20 @@ namespace MCPAutoCAD.Plugin.Bridge
         private static Task<object> RunInCommandContext(Document doc, Func<Document, object> write, Action? noEjecutada)
         {
             var tcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int cleaned = 0;
+            void LimpiarUnaVez()
+            {
+                if (Interlocked.Exchange(ref cleaned, 1) == 0)
+                {
+                    InvocarNoEjecutada(noEjecutada);
+                }
+            }
+
             DocumentCollection docs = AcApp.DocumentManager;
             if (docs.MdiActiveDocument != doc)
             {
                 // ExecuteInCommandContextAsync opera sobre el documento activo.
+                LimpiarUnaVez();
                 tcs.SetException(new InvalidOperationException("El documento activo cambió antes de escribir."));
                 return tcs.Task;
             }
@@ -88,7 +99,7 @@ namespace MCPAutoCAD.Plugin.Bridge
                         if (docs.MdiActiveDocument != doc)
                         {
                             // Fallo 36: el usuario cambió de documento entre la comprobación y la ejecución; no se escribe nada.
-                            InvocarNoEjecutada(noEjecutada);
+                            LimpiarUnaVez();
 
                             tcs.TrySetException(new ToolException(
                                 ErrorCodes.WrongDoc,
@@ -105,28 +116,52 @@ namespace MCPAutoCAD.Plugin.Bridge
                         catch
                         {
                             // Re-auditoría: la escritura no llega a ejecutarse; el llamador libera sus recursos.
-                            InvocarNoEjecutada(noEjecutada);
+                            LimpiarUnaVez();
                             throw;
                         }
 
+                        object? result = null;
+                        ExceptionDispatchInfo? failure = null;
                         bool written = false;
                         try
                         {
-                            object result = write(doc);
+                            result = write(doc);
                             written = true;
-                            tcs.TrySetResult(result);
+                        }
+                        catch (Exception ex)
+                        {
+                            failure = ExceptionDispatchInfo.Capture(ex);
                         }
                         finally
                         {
-                            ed.Command("_.UNDO", "_E");
-                            if (!written)
+                            try
                             {
-                                UndoFailedGroup(ed);
+                                ed.Command("_.UNDO", "_E");
+                                if (!written)
+                                {
+                                    UndoFailedGroup(ed);
+                                }
                             }
+                            catch (Exception undoEx)
+                            {
+                                PluginLog.Error("UndoGroup: fallo cerrando grupo BE/E", undoEx);
+                                failure ??= ExceptionDispatchInfo.Capture(undoEx);
+                            }
+                        }
+
+                        // Entregar el resultado solo cuando _.UNDO _E ya cerró (evita que RequestDispatcher libere _executing antes de tiempo).
+                        if (failure != null)
+                        {
+                            tcs.TrySetException(failure.SourceException);
+                        }
+                        else
+                        {
+                            tcs.TrySetResult(result!);
                         }
                     }
                     catch (Exception ex)
                     {
+                        LimpiarUnaVez();
                         tcs.TrySetException(ex);
                     }
 
@@ -136,6 +171,11 @@ namespace MCPAutoCAD.Plugin.Bridge
             launched.ContinueWith(
                 t =>
                 {
+                    if (!tcs.Task.IsCompleted)
+                    {
+                        LimpiarUnaVez();
+                    }
+
                     if (t.Exception != null)
                     {
                         tcs.TrySetException(t.Exception.InnerExceptions);

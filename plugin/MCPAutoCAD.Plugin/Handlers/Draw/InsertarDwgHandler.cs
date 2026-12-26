@@ -1,14 +1,17 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
 using MCPAutoCAD.GeometryCore;
+using MCPAutoCAD.GeometryCore.Audit;
 using MCPAutoCAD.GeometryCore.Draw;
 using MCPAutoCAD.Plugin.Bridge;
 using MCPAutoCAD.Plugin.Handlers.Audit;
@@ -29,6 +32,9 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
     internal sealed class InsertarDwgHandler : IToolHandler
     {
         private const int TiempoMs = 120000;
+        private static int _inFlight;
+        private static int _copyCounter;
+        private static int _orphansSwept;
 
         private static readonly string[] Allowed =
         {
@@ -49,7 +55,8 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             "transparencia, grosor, tipo de línea). Con modo: 'entidades' (defecto) clona entidades nativas al espacio " +
             "destino con prefijo_capas / prefijo_bloques opcionales, filtrar_capas / excluir_capas, desplazamiento, escala " +
             "y rotacion (tope 10000 modelo / 20000 efectivas). Con modo: 'bloque' lo inserta como definición de bloque. " +
-            "Sin confirmar: true solo PREVISUALIZA. Con confirmar: true escribe en un solo paso de deshacer.";
+            "Sin confirmar: true solo PREVISUALIZA. Con confirmar: true escribe en un solo paso de deshacer. " +
+            "Una llamada cada vez: otra simultánea devuelve BUSY sin escribir.";
 
         public bool RequiresDocument => true;
 
@@ -184,6 +191,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             public bool UnidadesCompatibles = true;
             public BBox2? CajaTransformada;
             public string? NombreBloqueFinal;
+            public HashSet<ObjectId> HatchSinAsociar = new HashSet<ObjectId>();
         }
 
         public void ValidateParams(JsonElement parameters) => Parse(parameters);
@@ -309,41 +317,79 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         public object Execute(JsonElement parameters, ExecutionContext ctx)
         {
             Params p = Parse(parameters);
-            Document doc = ctx.RequireDocument();
-            Database db = doc.Database;
-            List<string> warnings = AcadUtil.UnitWarnings(db);
-            int ins = p.Mode == CleanWrite.Mode.Write
-                ? DrawWrite.CheckUnits(db, p.AceptarSinUnidades, warnings)
-                : CleanWrite.ReadUnits(db);
-
-            if (!File.Exists(p.Ruta))
+            if (Interlocked.CompareExchange(ref _inFlight, 1, 0) != 0)
             {
-                throw new ToolException(
-                    ErrorCodes.NotFound,
-                    "El archivo '" + p.Ruta + "' no existe.",
-                    new Dictionary<string, object?> { ["archivo"] = p.Ruta });
+                throw ToolException.BusyQueue();
             }
 
-            long bytes;
-            try
+            Database? side = null;
+            string? tempCopy = null;
+            int released = 0;
+            Action release = () =>
             {
-                bytes = new FileInfo(p.Ruta).Length;
-            }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
-            {
-                throw ToolException.InvalidParams("ruta: no se pudo leer el archivo (" + ex.Message + ")");
-            }
+                if (Interlocked.Exchange(ref released, 1) == 0)
+                {
+                    try
+                    {
+                        if (side != null)
+                        {
+                            DisposeSide(side);
+                        }
+                    }
+                    finally
+                    {
+                        DeleteTempCopy(tempCopy);
+                        Interlocked.Exchange(ref _inFlight, 0);
+                    }
+                }
+            };
 
-            string? sizeErr = InsertDwgRules.ValidateSize(bytes);
-            if (sizeErr != null)
-            {
-                throw ToolException.InvalidParams(sizeErr);
-            }
-
-            Database side = BlockLibrary.ReadSide(p.Ruta);
             bool pendiente = false;
             try
             {
+                Document doc = ctx.RequireDocument();
+                Database db = doc.Database;
+                List<string> warnings = AcadUtil.UnitWarnings(db);
+                int ins = p.Mode == CleanWrite.Mode.Write
+                    ? DrawWrite.CheckUnits(db, p.AceptarSinUnidades, warnings)
+                    : CleanWrite.ReadUnits(db);
+
+                if (!File.Exists(p.Ruta))
+                {
+                    throw new ToolException(
+                        ErrorCodes.NotFound,
+                        "El archivo '" + p.Ruta + "' no existe.",
+                        new Dictionary<string, object?> { ["archivo"] = p.Ruta });
+                }
+
+                long bytes;
+                try
+                {
+                    bytes = new FileInfo(p.Ruta).Length;
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    throw ToolException.InvalidParams("ruta: no se pudo leer el archivo (" + ex.Message + ")");
+                }
+
+                string? sizeErr = InsertDwgRules.ValidateSize(bytes);
+                if (sizeErr != null)
+                {
+                    throw ToolException.InvalidParams(sizeErr);
+                }
+
+                SweepOrphanCopies();
+                if (ResumenArchivoHandler.IsOpenInSession(p.Ruta))
+                {
+                    warnings.Add(
+                        "El archivo origen '" + Path.GetFileName(p.Ruta)
+                        + "' está abierto en otra pestaña de AutoCAD: se inserta la última versión guardada en disco (no los cambios sin guardar).");
+                }
+
+                tempCopy = ReserveTempCopy(ctx.Pid, bytes);
+                CopySharedToTemp(p.Ruta, tempCopy);
+                side = ReadSideFromTemp(tempCopy, p.Ruta);
+
                 Prep prep = Prepare(db, side, p, ins, warnings);
 
                 if (p.Mode == CleanWrite.Mode.Preview)
@@ -400,17 +446,18 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                     : new[] { PlacementCheck.PointBox(p.Desplazamiento) };
                 PlacementCheck.Run(db, prep.Espacio, boxes, p.Forzar, "entidades", warnings);
 
+                Database sideDb = side;
                 object resultado = UndoGroup.Run(doc, d =>
                 {
                     try
                     {
-                        return Write(d, p, prep, side, warnings, ctx.Pid, ins);
+                        return Write(d, p, prep, sideDb, warnings, ctx.Pid, ins);
                     }
                     finally
                     {
-                        DisposeSide(side);
+                        release();
                     }
-                }, () => DisposeSide(side));
+                }, release);
                 pendiente = resultado is Task { IsCompleted: false };
                 return resultado;
             }
@@ -418,8 +465,142 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             {
                 if (!pendiente)
                 {
-                    DisposeSide(side);
+                    release();
                 }
+            }
+        }
+
+        private static string OwnTempFolder() =>
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MCPAutoCAD", "tmp");
+
+        private static void SweepOrphanCopies()
+        {
+            if (Interlocked.Exchange(ref _orphansSwept, 1) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                string folder = OwnTempFolder();
+                if (!Directory.Exists(folder))
+                {
+                    return;
+                }
+
+                foreach (string path in Directory.EnumerateFiles(folder, "insertar_*.dwg"))
+                {
+                    string name = Path.GetFileNameWithoutExtension(path);
+                    string[] parts = name.Split('_');
+                    if (parts.Length < 3 || !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int pid) || IsProcessAlive(pid))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        File.SetAttributes(path, FileAttributes.Normal);
+                        File.Delete(path);
+                        PluginLog.Info("insertar_dwg: borrada copia temporal huérfana '" + path + "'.");
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    {
+                        PluginLog.Warn("insertar_dwg: no se pudo borrar copia temporal huérfana '" + path + "': " + ex.Message);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                PluginLog.Warn("insertar_dwg: no se pudo revisar la carpeta temporal: " + ex.Message);
+            }
+        }
+
+        private static bool IsProcessAlive(int pid)
+        {
+            try
+            {
+                using (Process.GetProcessById(pid))
+                {
+                    return true;
+                }
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+        }
+
+        private static string ReserveTempCopy(int pid, long size)
+        {
+            string folder = OwnTempFolder();
+            var drive = new DriveInfo(Path.GetPathRoot(folder)!);
+            long free = drive.AvailableFreeSpace;
+            long required = FileAuditRules.RequiredFreeBytes(size);
+            if (free < required)
+            {
+                throw new ToolException(
+                    ErrorCodes.Internal,
+                    "No hay espacio en disco para la copia temporal de insertar_dwg.",
+                    new Dictionary<string, object?> { ["detalle"] = FileAuditRules.DiskSpaceDetail(free, required, drive.Name) });
+            }
+
+            Directory.CreateDirectory(folder);
+            int seq = Interlocked.Increment(ref _copyCounter);
+            return Path.Combine(folder, string.Create(CultureInfo.InvariantCulture, $"insertar_{pid}_{seq}.dwg"));
+        }
+
+        private static void CopySharedToTemp(string source, string destination)
+        {
+            try
+            {
+                using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None);
+                input.CopyTo(output);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                throw new ToolException(
+                    ErrorCodes.Internal,
+                    "No se pudo copiar el archivo '" + Path.GetFileName(source) + "' a una copia temporal para lectura segura.",
+                    new Dictionary<string, object?> { ["detalle"] = ex.GetType().Name + ": " + ex.Message, ["archivo"] = source });
+            }
+        }
+
+        private static Database ReadSideFromTemp(string tempCopy, string originalPath)
+        {
+            try
+            {
+                return BlockLibrary.ReadSide(tempCopy);
+            }
+            catch (ToolException ex) when (ex.Code == ErrorCodes.Internal)
+            {
+                object? detalle = ex.ExtraData.TryGetValue("detalle", out object? d) ? d : ex.Message;
+                throw new ToolException(
+                    ErrorCodes.Internal,
+                    "No se pudo leer el DWG '" + Path.GetFileName(originalPath) + "'.",
+                    new Dictionary<string, object?> { ["detalle"] = detalle, ["archivo"] = originalPath });
+            }
+        }
+
+        private static void DeleteTempCopy(string? path)
+        {
+            if (path == null || !File.Exists(path))
+            {
+                return;
+            }
+
+            try
+            {
+                File.SetAttributes(path, FileAttributes.Normal);
+                File.Delete(path);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                PluginLog.Warn("insertar_dwg: no se pudo borrar la copia temporal '" + path + "': " + ex.Message);
             }
         }
 
@@ -628,8 +809,14 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
 
                 foreach (KeyValuePair<ObjectId, (bool Completo, List<ObjectId> Contorno)> kv in asociativos)
                 {
-                    if (!idxMap.TryGetValue(kv.Key, out int iHatch) || !kv.Value.Completo || kv.Value.Contorno.Any(c => !idxMap.ContainsKey(c)))
+                    if (!idxMap.TryGetValue(kv.Key, out int iHatch))
                     {
+                        continue;
+                    }
+
+                    if (!kv.Value.Completo || kv.Value.Contorno.Any(c => !idxMap.ContainsKey(c)))
+                    {
+                        prep.HatchSinAsociar.Add(kv.Key);
                         continue;
                     }
 
@@ -716,7 +903,7 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             HashSet<string> capasAntes = LeerNombresCapas(db);
 
             // Paso 1: Renombrar capas/bloques en la base lateral EN MEMORIA (el DWG origen en disco no se toca jamás).
-            ApplyPrefixesInSide(side, p.PrefijoCapas, p.PrefijoBloques, warnings);
+            RunWithWorkingDatabase(side, () => ApplyPrefixesInSide(side, p.PrefijoCapas, p.PrefijoBloques, warnings));
 
             if (p.Modo == InsertDwgRules.ModoBloque)
             {
@@ -726,53 +913,89 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             return WriteAsEntities(db, p, prep, side, capasAntes, warnings, pid, ins);
         }
 
+        private static void RunWithWorkingDatabase(Database target, Action action)
+        {
+            Database? previous = HostApplicationServices.WorkingDatabase;
+            if (previous != target)
+            {
+                HostApplicationServices.WorkingDatabase = target;
+            }
+
+            try
+            {
+                action();
+            }
+            finally
+            {
+                if (previous != null && HostApplicationServices.WorkingDatabase != previous && !previous.IsDisposed)
+                {
+                    HostApplicationServices.WorkingDatabase = previous;
+                }
+            }
+        }
+
         private static object WriteAsEntities(
             Database db, Params p, Prep prep, Database side, HashSet<string> capasAntes,
             List<string> warnings, int pid, int ins)
         {
-            // Transformar en la base lateral en memoria si hay desplazamiento/escala/rotación.
+            // Desasociar antes de clonar los HATCH cuyo contorno no entra en la inserción y transformar en la base lateral.
             Matrix3d xform = BuildTransform(p.Desplazamiento, p.Escala, p.Rotacion);
-            if (!AcadUtil.IsIdentity(xform, 1e-9))
+            bool hasXform = !AcadUtil.IsIdentity(xform, 1e-9);
+            if (prep.HatchSinAsociar.Count > 0 || hasXform)
             {
-                TransformSideEntities(side, prep.Seleccion.Select(s => s.Id), xform);
+                RunWithWorkingDatabase(side, () =>
+                {
+                    if (prep.HatchSinAsociar.Count > 0)
+                    {
+                        DisassociateSideHatches(side, prep.HatchSinAsociar, warnings);
+                    }
+
+                    if (hasXform)
+                    {
+                        TransformSideEntities(side, prep.Seleccion.Select(s => s.Id), xform, warnings);
+                    }
+                });
             }
 
             List<List<int>> lotes = ImportGeometryRules.LotesPonderados(
                 prep.Seleccion.Count, prep.Pesos, prep.Grupos, InsertDwgRules.BatchSize);
             var clonados = new Dictionary<ObjectId, ObjectId>();
 
-            for (int k = 0; k < lotes.Count; k++)
+            RunWithWorkingDatabase(db, () =>
             {
-                var ids = new ObjectIdCollection();
-                var batchSet = new HashSet<ObjectId>();
-                foreach (int idx in lotes[k])
+                for (int k = 0; k < lotes.Count; k++)
                 {
-                    ObjectId id = prep.Seleccion[idx].Id;
-                    ids.Add(id);
-                    batchSet.Add(id);
-                }
-
-                using var mapa = new IdMapping();
-                try
-                {
-                    side.WblockCloneObjects(ids, prep.SpaceId, mapa, DuplicateRecordCloning.Ignore, false);
-                }
-                catch (AcRuntimeException ex)
-                {
-                    throw new ToolException(
-                        ErrorCodes.Internal,
-                        "No se pudo insertar el DWG '" + Path.GetFileName(p.Ruta) + "' (lote " + (k + 1) + " de " + lotes.Count + ").",
-                        new Dictionary<string, object?> { ["detalle"] = "WblockCloneObjects: " + ex.ErrorStatus + ": " + ex.Message });
-                }
-
-                foreach (IdPair pair in mapa)
-                {
-                    if (pair.IsCloned && batchSet.Contains(pair.Key) && !pair.Value.IsNull)
+                    var ids = new ObjectIdCollection();
+                    var batchSet = new HashSet<ObjectId>();
+                    foreach (int idx in lotes[k])
                     {
-                        clonados[pair.Key] = pair.Value;
+                        ObjectId id = prep.Seleccion[idx].Id;
+                        ids.Add(id);
+                        batchSet.Add(id);
+                    }
+
+                    using var mapa = new IdMapping();
+                    try
+                    {
+                        side.WblockCloneObjects(ids, prep.SpaceId, mapa, DuplicateRecordCloning.Ignore, false);
+                    }
+                    catch (AcRuntimeException ex)
+                    {
+                        throw new ToolException(
+                            ErrorCodes.Internal,
+                            "No se pudo insertar el DWG '" + Path.GetFileName(p.Ruta) + "' (lote " + (k + 1) + " de " + lotes.Count + ").",
+                            new Dictionary<string, object?> { ["detalle"] = "WblockCloneObjects: " + ex.ErrorStatus + ": " + ex.Message });
+                    }
+
+                    foreach (IdPair pair in mapa)
+                    {
+                        if (pair.IsCloned && batchSet.Contains(pair.Key) && !pair.Value.IsNull)
+                        {
+                            clonados[pair.Key] = pair.Value;
+                        }
                     }
                 }
-            }
+            });
 
             var handlesMuestra = new List<string>(InsertDwgRules.MaxSampleHandles);
             int nCreadas = 0;
@@ -801,73 +1024,80 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
         {
             if (p.FiltrarCapas != null || p.ExcluirCapas != null)
             {
-                var cache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-                using (Transaction tr = side.TransactionManager.StartTransaction())
+                RunWithWorkingDatabase(side, () =>
                 {
-                    var btSide = (BlockTable)tr.GetObject(side.BlockTableId, OpenMode.ForRead);
-                    var modelSide = (BlockTableRecord)tr.GetObject(btSide[BlockTableRecord.ModelSpace], OpenMode.ForRead);
-                    foreach (ObjectId id in modelSide)
+                    var cache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+                    using (Transaction tr = side.TransactionManager.StartTransaction())
                     {
-                        if (!id.IsNull && !id.IsErased && tr.GetObject(id, OpenMode.ForRead, false) is Entity ent)
+                        var btSide = (BlockTable)tr.GetObject(side.BlockTableId, OpenMode.ForRead);
+                        var modelSide = (BlockTableRecord)tr.GetObject(btSide[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                        foreach (ObjectId id in modelSide)
                         {
-                            if (!PassesLayerFilters(ent.Layer ?? "0", p.FiltrarCapas, p.ExcluirCapas, cache))
+                            if (!id.IsNull && !id.IsErased && tr.GetObject(id, OpenMode.ForRead, false) is Entity ent)
                             {
-                                tr.GetObject(id, OpenMode.ForWrite, false, true).Erase();
+                                if (!PassesLayerFilters(ent.Layer ?? "0", p.FiltrarCapas, p.ExcluirCapas, cache))
+                                {
+                                    tr.GetObject(id, OpenMode.ForWrite, false, true).Erase();
+                                }
                             }
                         }
+
+                        tr.Commit();
+                    }
+                });
+            }
+
+            string blockName = prep.NombreBloqueFinal!;
+            string? createdHandle = null;
+            RunWithWorkingDatabase(db, () =>
+            {
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    ObjectId btrId;
+                    try
+                    {
+                        btrId = db.Insert(blockName, side, true);
+                    }
+                    catch (AcRuntimeException ex)
+                    {
+                        throw new ToolException(
+                            ErrorCodes.Internal,
+                            "No se pudo insertar el DWG como bloque: " + Path.GetFileName(p.Ruta) + ".",
+                            new Dictionary<string, object?> { ["detalle"] = "Database.Insert: " + ex.ErrorStatus + ": " + ex.Message });
+                    }
+
+                    if (prep.InsArchivo > 0 && UnitsTable.IsInRange(prep.InsArchivo)
+                        && tr.GetObject(btrId, OpenMode.ForRead, false) is BlockTableRecord btr)
+                    {
+                        if ((int)btr.Units != prep.InsArchivo)
+                        {
+                            btr.UpgradeOpen();
+                            btr.Units = (UnitsValue)prep.InsArchivo;
+                        }
+                    }
+
+                    SpaceResolver.ResolvedSpace resolved = SpaceResolver.Resolve(db, tr, p.Espacio);
+                    DrawLayerFactory.Result layer = DrawLayerFactory.Ensure(db, tr, p.CapaDestino, null, warnings);
+                    var space = (BlockTableRecord)tr.GetObject(resolved.Btr.ObjectId, OpenMode.ForWrite);
+                    var br = new BlockReference(AcadUtil.ToPoint3d(p.Desplazamiento), btrId);
+                    DrawWrite.ApplyByLayer(br, db, layer.Id);
+                    br.ScaleFactors = new Scale3d(p.Escala, p.Escala, p.Escala);
+                    br.Rotation = Angles.ToRadians(Angles.Normalize360(p.Rotacion));
+                    createdHandle = DrawWrite.Append(space, tr, br);
+                    BBox2? placedBox = AcadUtil.TryBBox2(br);
+                    if (placedBox != null)
+                    {
+                        prep.CajaTransformada = placedBox;
                     }
 
                     tr.Commit();
                 }
-            }
+            });
 
-            string blockName = prep.NombreBloqueFinal!;
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                ObjectId btrId;
-                try
-                {
-                    btrId = db.Insert(blockName, side, true);
-                }
-                catch (AcRuntimeException ex)
-                {
-                    throw new ToolException(
-                        ErrorCodes.Internal,
-                        "No se pudo insertar el DWG como bloque: " + Path.GetFileName(p.Ruta) + ".",
-                        new Dictionary<string, object?> { ["detalle"] = "Database.Insert: " + ex.ErrorStatus + ": " + ex.Message });
-                }
-
-                if (prep.InsArchivo > 0 && UnitsTable.IsInRange(prep.InsArchivo)
-                    && tr.GetObject(btrId, OpenMode.ForRead, false) is BlockTableRecord btr)
-                {
-                    if ((int)btr.Units != prep.InsArchivo)
-                    {
-                        btr.UpgradeOpen();
-                        btr.Units = (UnitsValue)prep.InsArchivo;
-                    }
-                }
-
-                SpaceResolver.ResolvedSpace resolved = SpaceResolver.Resolve(db, tr, p.Espacio);
-                DrawLayerFactory.Result layer = DrawLayerFactory.Ensure(db, tr, p.CapaDestino, null, warnings);
-                var space = (BlockTableRecord)tr.GetObject(resolved.Btr.ObjectId, OpenMode.ForWrite);
-                var br = new BlockReference(AcadUtil.ToPoint3d(p.Desplazamiento), btrId);
-                DrawWrite.ApplyByLayer(br, db, layer.Id);
-                br.ScaleFactors = new Scale3d(p.Escala, p.Escala, p.Escala);
-                br.Rotation = Angles.ToRadians(Angles.Normalize360(p.Rotacion));
-                string handle = DrawWrite.Append(space, tr, br);
-                BBox2? placedBox = AcadUtil.TryBBox2(br);
-                if (placedBox != null)
-                {
-                    prep.CajaTransformada = placedBox;
-                }
-
-                tr.Commit();
-
-                HashSet<string> capasDespues = LeerNombresCapas(db);
-                List<string> capasCreadas = capasDespues.Where(c => !capasAntes.Contains(c))
-                    .OrderBy(c => c, StringComparer.OrdinalIgnoreCase).ToList();
-                return BuildResponse(pid, CleanWrite.Mode.Write, ins, warnings, p, prep, capasCreadas, new List<string> { handle }, nOverride: 1);
-            }
+            HashSet<string> capasDespues = LeerNombresCapas(db);
+            List<string> capasCreadas = capasDespues.Where(c => !capasAntes.Contains(c))
+                .OrderBy(c => c, StringComparer.OrdinalIgnoreCase).ToList();
+            return BuildResponse(pid, CleanWrite.Mode.Write, ins, warnings, p, prep, capasCreadas, new List<string> { createdHandle! }, nOverride: 1);
         }
 
         private static void ApplyPrefixesInSide(Database side, string? prefCapas, string? prefBloques, List<string> warnings)
@@ -941,29 +1171,59 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
             }
         }
 
-        private static void TransformSideEntities(Database side, IEnumerable<ObjectId> ids, Matrix3d xform)
+        private static List<LayerTableRecord> UnlockSideLayers(Database side, Transaction tr)
         {
+            var unlocked = new List<LayerTableRecord>();
+            var lt = (LayerTable)tr.GetObject(side.LayerTableId, OpenMode.ForRead);
+            foreach (ObjectId lid in lt)
+            {
+                if (!lid.IsNull && !lid.IsErased
+                    && tr.GetObject(lid, OpenMode.ForRead, false) is LayerTableRecord ltr && ltr.IsLocked)
+                {
+                    ltr.UpgradeOpen();
+                    ltr.IsLocked = false;
+                    unlocked.Add(ltr);
+                }
+            }
+
+            return unlocked;
+        }
+
+        private static void DisassociateSideHatches(Database side, ICollection<ObjectId> hatchIds, List<string> warnings)
+        {
+            int noAsociativos = 0;
+            int fallos = 0;
             using (Transaction tr = side.TransactionManager.StartTransaction())
             {
-                // Desbloquear temporalmente capas bloqueadas del DWG lateral para permitir TransformBy en memoria.
-                var unlocked = new List<LayerTableRecord>();
-                var lt = (LayerTable)tr.GetObject(side.LayerTableId, OpenMode.ForRead);
-                foreach (ObjectId lid in lt)
+                List<LayerTableRecord> unlocked = UnlockSideLayers(side, tr);
+                foreach (ObjectId hid in hatchIds)
                 {
-                    if (!lid.IsNull && !lid.IsErased
-                        && tr.GetObject(lid, OpenMode.ForRead, false) is LayerTableRecord ltr && ltr.IsLocked)
+                    if (hid.IsNull || hid.IsErased)
                     {
-                        ltr.UpgradeOpen();
-                        ltr.IsLocked = false;
-                        unlocked.Add(ltr);
+                        continue;
                     }
-                }
 
-                foreach (ObjectId id in ids)
-                {
-                    if (!id.IsNull && !id.IsErased && tr.GetObject(id, OpenMode.ForWrite, false) is Entity ent)
+                    try
                     {
-                        ent.TransformBy(xform);
+                        if (tr.GetObject(hid, OpenMode.ForWrite, false) is Hatch hn)
+                        {
+                            bool eraAsociativo = hn.Associative;
+                            hn.Associative = false;
+                            if (hn.GetAssociatedObjectIds().Count > 0)
+                            {
+                                hn.RemoveAssociatedObjectIds();
+                            }
+
+                            if (eraAsociativo)
+                            {
+                                noAsociativos++;
+                            }
+                        }
+                    }
+                    catch (AcRuntimeException ex)
+                    {
+                        fallos++;
+                        PluginLog.Warn("insertar_dwg: no se pudo desasociar HATCH en base lateral (" + ex.ErrorStatus + "): " + ex.Message);
                     }
                 }
 
@@ -973,6 +1233,67 @@ namespace MCPAutoCAD.Plugin.Handlers.Draw
                 }
 
                 tr.Commit();
+            }
+
+            if (noAsociativos > 0)
+            {
+                string? aviso = ImportGeometryRules.AvisoHatchNoAsociativos(noAsociativos);
+                if (aviso != null)
+                {
+                    warnings.Add(aviso.Replace("importar_geometria", "insertar_dwg", StringComparison.Ordinal));
+                }
+            }
+
+            if (fallos > 0)
+            {
+                warnings.Add(
+                    "insertar_dwg: " + fallos.ToString(CultureInfo.InvariantCulture)
+                    + " sombreado(s) con contorno incompleto no se pudieron desasociar antes de clonar.");
+            }
+        }
+
+        private static void TransformSideEntities(Database side, IEnumerable<ObjectId> ids, Matrix3d xform, List<string> warnings)
+        {
+            int fallos = 0;
+            using (Transaction tr = side.TransactionManager.StartTransaction())
+            {
+                // Desbloquear temporalmente capas bloqueadas del DWG lateral para permitir TransformBy en memoria.
+                List<LayerTableRecord> unlocked = UnlockSideLayers(side, tr);
+
+                foreach (ObjectId id in ids)
+                {
+                    if (id.IsNull || id.IsErased)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        if (tr.GetObject(id, OpenMode.ForWrite, false) is Entity ent)
+                        {
+                            ent.TransformBy(xform);
+                        }
+                    }
+                    catch (AcRuntimeException ex)
+                    {
+                        fallos++;
+                        PluginLog.Warn("insertar_dwg: error transformando entidad en base lateral (" + ex.ErrorStatus + "): " + ex.Message);
+                    }
+                }
+
+                foreach (LayerTableRecord ltr in unlocked)
+                {
+                    ltr.IsLocked = true;
+                }
+
+                tr.Commit();
+            }
+
+            if (fallos > 0)
+            {
+                warnings.Add(
+                    "insertar_dwg: " + fallos.ToString(CultureInfo.InvariantCulture)
+                    + " entidad(es) no admitieron TransformBy en la base lateral y se clonaron sin transformar.");
             }
         }
 

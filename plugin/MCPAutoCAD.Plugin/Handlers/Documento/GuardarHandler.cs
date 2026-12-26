@@ -190,25 +190,66 @@ namespace MCPAutoCAD.Plugin.Handlers.Documento
                 return Build(ctx, true, false, doc, ruta, esActivo, modificado, null, version, versionOriginal, null, warnings);
             }
 
+            bool? modificadoDespues = null;
+            bool activadoTemporalmente = false;
             try
             {
-                // Siempre con LockDocument (también en documentos no activos) y SaveAs determinista: misma ruta, versión
-                // original y .bak según ISAVEBAK. Save() sin argumentos no garantiza nada de eso.
-                using (doc.LockDocument())
+                SaveWithWorkingDatabase(doc, db, ruta, bak, formato);
+            }
+            catch (AcRuntimeException ex) when (!esActivo)
+            {
+                PluginLog.Warn("guardar: SaveAs en pestaña no activa '" + ruta + "' falló (" + ex.Message + "); intentando activación temporal.");
+                bool puedeActivar = docs.IsApplicationContext
+                    && docs.DocumentActivationEnabled
+                    && (activo == null || string.IsNullOrEmpty(activo.CommandInProgress));
+                if (!puedeActivar || !DocumentoSupport.Activar(docs, doc))
                 {
-                    db.SaveAs(ruta, bak, formato, db.SecurityParameters);
+                    throw new ToolException(
+                        ErrorCodes.WrongDoc,
+                        "El documento '" + Path.GetFileName(ruta) + "' no es la pestaña activa"
+                        + (activo == null ? "" : " (activo: '" + Path.GetFileName(activo.Name ?? "") + "')")
+                        + " y AutoCAD impidió guardarlo en segundo plano (" + ex.Message
+                        + "). Actívelo primero con activar_documento y reintente guardar.",
+                        new Dictionary<string, object?>
+                        {
+                            ["documento_pedido"] = Path.GetFileName(ruta),
+                            ["documento_activo"] = activo == null ? null : Path.GetFileName(activo.Name ?? ""),
+                            ["ruta"] = ruta,
+                            ["detalle"] = ex.GetType().Name + ": " + ex.Message,
+                        });
+                }
+
+                activadoTemporalmente = true;
+                try
+                {
+                    SaveWithWorkingDatabase(doc, db, ruta, bak, formato);
+                    modificadoDespues = Modificado(true);
+                }
+                catch (Exception ex2) when (ex2 is AcRuntimeException || ex2 is IOException || ex2 is UnauthorizedAccessException || ex2 is InvalidOperationException)
+                {
+                    throw InternalSaveError(ruta, ex2);
+                }
+                finally
+                {
+                    if (activo != null && !ReferenceEquals(docs.MdiActiveDocument, activo))
+                    {
+                        bool restaurado = DocumentoSupport.Activar(docs, activo);
+                        warnings.Add(restaurado
+                            ? "Se activó temporalmente el documento para guardarlo en AutoCAD y se restauró la pestaña activa anterior."
+                            : "Se activó temporalmente el documento para guardarlo, pero AutoCAD no permitió restaurar la pestaña activa anterior.");
+                    }
                 }
             }
             catch (Exception ex) when (ex is AcRuntimeException || ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException)
             {
-                PluginLog.Error("guardar: no se pudo guardar '" + ruta + "'", ex);
-                throw new ToolException(
-                    ErrorCodes.Internal,
-                    "No se pudo guardar el documento en su ruta.",
-                    new Dictionary<string, object?> { ["ruta"] = ruta, ["detalle"] = ex.GetType().Name + ": " + ex.Message });
+                throw InternalSaveError(ruta, ex);
             }
 
-            bool? modificadoDespues = Modificado(esActivo);
+            esActivo = ReferenceEquals(docs.MdiActiveDocument, doc);
+            if (!activadoTemporalmente)
+            {
+                modificadoDespues = Modificado(esActivo);
+            }
             // El guardado ya se hizo: si no se puede leer el tamaño, no falla la llamada; queda como null con advertencia.
             long? tamano = null;
             try
@@ -222,6 +263,37 @@ namespace MCPAutoCAD.Plugin.Handlers.Documento
 
             PluginLog.Info("guardar: '" + ruta + "' guardado" + (tamano == null ? "" : ", " + tamano + " bytes") + ".");
             return Build(ctx, false, true, doc, ruta, esActivo, modificado, modificadoDespues, version, versionOriginal, tamano, warnings);
+        }
+
+        /// <summary>Guarda asegurando WorkingDatabase=db y LockDocument (Fallo 74: pestañas no activas).</summary>
+        private static void SaveWithWorkingDatabase(
+            Document doc, Database db, string ruta, bool bak, Autodesk.AutoCAD.DatabaseServices.DwgVersion formato)
+        {
+            Database? prevWorking = HostApplicationServices.WorkingDatabase;
+            HostApplicationServices.WorkingDatabase = db;
+            try
+            {
+                using (doc.LockDocument())
+                {
+                    db.SaveAs(ruta, bak, formato, db.SecurityParameters);
+                }
+            }
+            finally
+            {
+                if (prevWorking != null)
+                {
+                    HostApplicationServices.WorkingDatabase = prevWorking;
+                }
+            }
+        }
+
+        private static ToolException InternalSaveError(string ruta, Exception ex)
+        {
+            PluginLog.Error("guardar: no se pudo guardar '" + ruta + "'", ex);
+            return new ToolException(
+                ErrorCodes.Internal,
+                "No se pudo guardar el documento en su ruta (" + ex.Message + ").",
+                new Dictionary<string, object?> { ["ruta"] = ruta, ["detalle"] = ex.GetType().Name + ": " + ex.Message });
         }
 
         /// <summary>DBMOD solo es fiable para el documento activo. null si no es activo o si la sysvar no se puede leer.</summary>

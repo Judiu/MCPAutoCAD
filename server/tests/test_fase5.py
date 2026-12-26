@@ -275,14 +275,14 @@ def error_lote(funcion: Any, *args: Any) -> str:
 
 def test_versiones_0_8() -> None:
     # Servidor 0.8.2 (respaldo accoreconsole, umbrales de unidad, plazo 300 s); el plugin y el protocolo siguen en 0.8.0 / "0.8".
-    assert (mcp_autocad.__version__, mcp_autocad.PROTOCOL_VERSION) == ("0.8.8", "0.8")
+    assert (mcp_autocad.__version__, mcp_autocad.PROTOCOL_VERSION) == ("0.8.9", "0.8")
     assert server_mod.PROTOCOL_VERSION == "0.8"
     assert (fake_plugin.FAKE_PLUGIN_VERSION, fake_plugin.FAKE_PROTOCOL_VERSION) == ("0.8.0", "0.8")
 
 
 def test_pyproject_0_8_con_ezdxf_opcional() -> None:
     texto = (RAIZ / "server" / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.8.8"' in texto
+    assert 'version = "0.8.9"' in texto
     assert '[project.optional-dependencies]' in texto and 'oda = ["ezdxf>=1.4"]' in texto
 
 
@@ -3885,6 +3885,12 @@ def test_timeout_lento_de_importar_geometria() -> None:
     # Plugin 0.10.1: importar_geometria espera hasta 120 s en el hilo principal (DXF grande); el servidor, 150 s.
     assert SLOW_METHODS["importar_geometria"] == 150.0
     assert PipeClient(lambda: None, timeout=15).timeout_for("importar_geometria") == 150.0  # type: ignore[arg-type,return-value]
+
+
+def test_timeout_lento_de_insertar_dwg() -> None:
+    # Fallo 76 (servidor 0.8.9 / plugin 0.10.12): insertar_dwg espera hasta 120 s en el hilo principal; el servidor, 150 s.
+    assert SLOW_METHODS["insertar_dwg"] == 150.0
+    assert PipeClient(lambda: None, timeout=15).timeout_for("insertar_dwg") == 150.0  # type: ignore[arg-type,return-value]
 
 
 def test_timeout_lento_de_nuevo_documento() -> None:

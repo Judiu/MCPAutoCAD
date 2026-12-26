@@ -46,3 +46,7 @@ MCP_AutoCAD/
 
 # Memoria de proyectos LPS (datos de clientes: no versionar)
 memoria_proyectos/
+
+# Evals de la skill autocad-lps: la copia de la skill lleva estándares de la oficina; los resultados llevan trazas
+tests/evals/plugin-lps/skills/
+tests/evals/plugin-lps/evals/results/
